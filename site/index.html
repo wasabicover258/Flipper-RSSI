@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flipper RSSI – Web-Flasher für BW16 / 5Ghost</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>Flipper RSSI</h1>
+    <p class="sub">Web-Flasher und Test für die WRF-Firmware (BW16 / RTL8720DN) und die Flipper-App <b>WiFi RSSI Finder</b>.</p>
+    <p class="note">Inoffizielles Community-Projekt. Nicht mit PINGEQUA oder Flipper Devices verbunden.
+      Nur passiver Empfang: kein Deauth, kein Evil Twin, keine Handshake-Aufzeichnung.</p>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="unsupported" class="banner warn" hidden>
+    Dieser Browser kann keine seriellen Geräte ansprechen. Bitte <b>Chrome</b> oder <b>Edge</b> am Desktop verwenden.
+    Die Downloads unten funktionieren trotzdem.
+  </div>
+  <div id="simbanner" class="banner info" hidden>
+    <b>Simulator-Modus</b> (<code>?sim=1</code>): Es wird kein echtes Gerät angesprochen.
+  </div>
+
+  <section class="card" id="sec-connect">
+    <h2><span class="num">1</span> Board verbinden</h2>
+    <p>Board <b>vom Flipper abziehen</b> und per USB-C an den Computer anschließen. Dann den COM-Port wählen
+      (meist „USB-SERIAL CH340 (COMx)“).</p>
+    <div class="row">
+      <button id="btn-connect" class="primary">COM-Port wählen und verbinden</button>
+      <button id="btn-disconnect" hidden>Trennen</button>
+      <span id="conn-status" class="status">Nicht verbunden</span>
+    </div>
+  </section>
+
+  <section class="card" id="sec-flash">
+    <h2><span class="num">2</span> Firmware flashen</h2>
+    <p>Firmware <b id="fw-version">–</b> für BW16 / RTL8720DN. Geschrieben werden nur Bootloader und App
+      (<code>0x08000000</code>–<code id="fw-end">…</code>). Der letzte Flash-Sektor (UID des 5Ghost-Boards) wird nie
+      gelöscht; seine Prüfsumme wird vorher und nachher verglichen.</p>
+
+    <fieldset>
+      <legend>Welches Board?</legend>
+      <label><input type="radio" name="target" value="5ghost" checked> PINGEQUA 5Ghost (BW16)</label>
+      <label><input type="radio" name="target" value="bw16"> anderes BW16-Board (Ai-Thinker o. ä.)</label>
+    </fieldset>
+    <fieldset>
+      <legend>Download-Modus</legend>
+      <label><input type="radio" name="mode" value="auto" checked> automatisch (DTR/RTS)</label>
+      <label><input type="radio" name="mode" value="manual"> von Hand: <b>BURN</b> halten, <b>RST</b> kurz drücken, <b>BURN</b> loslassen – dann „Flashen“</label>
+    </fieldset>
+    <fieldset>
+      <legend>Vor dem Start</legend>
+      <label><input type="checkbox" id="chk-detached"> Das Board ist vom Flipper getrennt und nur per USB angeschlossen.</label>
+      <label id="lbl-recovery"><input type="checkbox" id="chk-recovery"> Ich habe den
+        <a href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">offiziellen 5Ghost-Flasher</a>
+        einmal mit der Original-Firmware ausprobiert und weiß, wie ich zurückkomme.</label>
+    </fieldset>
+
+    <div class="row">
+      <button id="btn-flash" class="primary" disabled>Firmware flashen</button>
+      <span id="flash-status" class="status"></span>
+    </div>
+    <div class="progress" hidden id="progress"><div id="progress-bar"></div><span id="progress-label"></span></div>
+    <details id="flash-log-wrap">
+      <summary>Protokoll</summary>
+      <pre id="flash-log" class="log"></pre>
+    </details>
+  </section>
+
+  <section class="card" id="sec-test">
+    <h2><span class="num">3</span> Testen (ohne Flipper)</h2>
+    <p>Spricht die Firmware über USB an. Mit der Original-5Ghost-Firmware funktioniert nur „Kennung“ und „Scan“.</p>
+    <div class="row">
+      <button id="btn-hello" disabled>Kennung abfragen</button>
+      <button id="btn-scan" disabled>Netze scannen (~11 s)</button>
+      <button id="btn-stop" disabled>Stopp</button>
+    </div>
+    <div id="ident" class="status"></div>
+    <div class="tablewrap" hidden id="ap-wrap">
+      <table id="ap-table">
+        <thead><tr><th>SSID</th><th>BSSID</th><th class="r">Kanal</th><th>Sicherheit</th><th class="r">RSSI</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="track" class="track" hidden>
+      <div class="track-head">Verfolge <b id="track-name"></b> <span id="track-bssid" class="mono"></span>, Kanal <span id="track-ch"></span></div>
+      <div class="track-val"><span id="track-rssi">–</span> <span class="unit">dBm</span> <span id="track-trend"></span></div>
+      <div class="track-meta">gemittelt über 5 Werte · <span id="track-rate"></span> · RSSI ist keine Entfernung, nur ein Trend</div>
+    </div>
+    <div class="row">
+      <input id="raw-cmd" type="text" placeholder="Befehl, z. B. PING" maxlength="90" disabled>
+      <button id="btn-raw" disabled>Senden</button>
+    </div>
+    <details>
+      <summary>Rohdaten</summary>
+      <pre id="console-log" class="log"></pre>
+    </details>
+  </section>
+
+  <section class="card" id="sec-downloads">
+    <h2><span class="num">4</span> Downloads</h2>
+    <h3>Flipper-App „WiFi RSSI Finder“</h3>
+    <p>Nach <code>SD/apps/GPIO/</code> kopieren (z. B. mit qFlipper). Gebaut für Flipper-Firmware Official 1.5.x
+      (API 88.x); andere Firmwares brauchen einen eigenen Build.</p>
+    <ul id="fap-list" class="files"></ul>
+    <h3>Firmware-Dateien</h3>
+    <ul id="fw-list" class="files"></ul>
+    <p class="small"><a href="files/firmware-SHA256SUMS.txt">SHA256SUMS.txt</a> · Quellcode und Build-Anleitung im
+      <a id="repo-link" href="https://github.com/wasabicover258/Flipper-RSSI">GitHub-Repository</a></p>
+  </section>
+
+  <section class="card" id="sec-back">
+    <h2><span class="num">5</span> Zurück zur Original-Firmware</h2>
+    <p>Board vom Flipper trennen, per USB anschließen und im
+      <a href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">offiziellen 5Ghost-Flasher</a>
+      die Original-Firmware flashen. Die Original-App funktioniert danach wie vorher.</p>
+  </section>
+</main>
+
+<footer class="wrap small">
+  MIT-Lizenz. Die Firmware enthält Realtek-SDK-Bestandteile (Apache-2.0 / MIT) und FreeRTOS, lwIP;
+  Bootloader und Flashloader stammen aus dem Realtek-Paket <code>ameba-arduino-d</code> (MIT).
+  Details: <a href="https://github.com/wasabicover258/Flipper-RSSI/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
+  Benutzung auf eigenes Risiko.
+</footer>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

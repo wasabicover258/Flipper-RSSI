@@ -1,0 +1,300 @@
+/*
+ * WiFi RSSI Finder – board session state machine. See session.h.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "session.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define KEEP_SCANS 3u /* APs unseen for this many sweeps drop out of the list */
+
+void session_default_config(SessionConfig* c) {
+    memset(c, 0, sizeof(*c));
+    c->probe_interval_ms = 400;
+    c->probe_timeout_ms = 2400; /* original app: ~2.4 s no-module fallback */
+    c->sweep_timeout_ms = 25000; /* original app: 50 x 500 ms per LISTAP round */
+    c->track_interval_ms = 0; /* LISTAP itself already takes ~10.6 s */
+    c->fast_watchdog_ms = 3000;
+    c->fast_keepalive_ms = 10000;
+    c->max_timeouts = 3;
+    c->filter_window = 5;
+    c->filter_mode = RssiModeMedian;
+    c->trend_hysteresis_db = 3;
+    c->scan_three_rounds = false;
+    c->allow_fast_mode = true;
+}
+
+void session_init(Session* s, const SessionConfig* cfg, SessionSendFn send, SessionSampleFn on_sample, void* ctx) {
+    memset(s, 0, sizeof(*s));
+    s->cfg = *cfg;
+    s->send = send;
+    s->on_sample = on_sample;
+    s->ctx = ctx;
+    s->state = SessionIdle;
+    ap_table_clear(&s->table);
+    rssi_filter_init(&s->filter, cfg->filter_window, cfg->filter_mode, cfg->trend_hysteresis_db);
+}
+
+static void tx(Session* s, const char* cmd) {
+    if(s->send) s->send(cmd, s->ctx);
+}
+
+static void set_error(Session* s, const char* msg) {
+    if(msg != s->error) snprintf(s->error, sizeof(s->error), "%s", msg);
+    s->state = SessionError;
+}
+
+static void send_listap(Session* s, uint32_t now) {
+    ap_table_begin_scan(&s->table);
+    s->scan_aps = 0;
+    s->sweep_in_flight = true;
+    s->sweep_started_ms = now;
+    tx(s, s->cfg.scan_three_rounds ? "LISTAP 3\n" : "LISTAP\n");
+}
+
+static void record(Session* s, int16_t raw, uint32_t now) {
+    rssi_filter_add(&s->filter, raw, now);
+    if(s->on_sample) s->on_sample(s->target, s->target_channel, raw, now, s->ctx);
+}
+
+bool session_fast_mode_available(const Session* s) {
+    return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "rssi_track");
+}
+
+void session_probe(Session* s, uint32_t now) {
+    s->have_ident = false;
+    memset(&s->ident, 0, sizeof(s->ident));
+    s->state = SessionProbing;
+    s->probe_started_ms = now;
+    s->probe_last_ms = now;
+    tx(s, "HELLO\n");
+}
+
+void session_start_scan(Session* s, uint32_t now) {
+    if(s->state == SessionTracking) return; /* GUI must stop tracking first */
+    s->error[0] = '\0';
+    s->consecutive_timeouts = 0;
+    s->state = SessionScanning;
+    /* A sweep that is still running (e.g. left over from tracking) is a valid
+     * LISTAP sweep too: wait for it instead of sending a second command. */
+    if(!s->sweep_in_flight) send_listap(s, now);
+}
+
+bool session_track(Session* s, uint16_t idx, uint32_t now) {
+    if(idx >= s->table.count) return false;
+    if(s->state != SessionApList && s->state != SessionIdle) return false;
+    const WrfAp* ap = &s->table.e[idx].ap;
+    memcpy(s->target, ap->bssid, 6);
+    s->target_channel = ap->channel;
+    s->target_set = true;
+    rssi_filter_init(&s->filter, s->cfg.filter_window, s->cfg.filter_mode, s->cfg.trend_hysteresis_db);
+    /* The AP's RSSI from the list scan is a valid first measurement. */
+    if(ap->rssi != WRF_RSSI_INVALID) record(s, ap->rssi, s->table.e[idx].last_seen_ms);
+    s->consecutive_timeouts = 0;
+    s->state = SessionTracking;
+    s->error[0] = '\0';
+
+    if(s->cfg.allow_fast_mode && session_fast_mode_available(s) && !s->sweep_in_flight) {
+        char cmd[48];
+        if(wrf_cmd_rssi_start(cmd, sizeof(cmd), s->target, s->target_channel)) {
+            s->mode = TrackModeFast;
+            s->fast_last_ms = now;
+            s->fast_ping_ms = now;
+            tx(s, cmd);
+            return true;
+        }
+    }
+    s->mode = TrackModeCompat;
+    s->next_sweep_ms = now; /* start immediately, or once the running sweep ends */
+    if(!s->sweep_in_flight) send_listap(s, now);
+    return true;
+}
+
+void session_stop(Session* s, uint32_t now) {
+    (void)now;
+    if(s->state == SessionTracking && s->mode == TrackModeFast) {
+        tx(s, "RSSI_STOP\n");
+        s->mode = TrackModeCompat;
+    }
+    if(s->state == SessionTracking || s->state == SessionScanning) {
+        s->state = s->sweep_in_flight ? SessionStopping : SessionApList;
+    } else if(s->state == SessionError) {
+        s->state = s->table.count ? SessionApList : SessionIdle;
+    }
+}
+
+void session_shutdown(Session* s) {
+    if(s->state == SessionTracking && s->mode == TrackModeFast) tx(s, "RSSI_STOP\n");
+    /* STOP is the documented "end current operation" command of the original firmware. */
+    tx(s, "STOP\n");
+    s->sweep_in_flight = false;
+    s->state = SessionIdle;
+}
+
+static void sweep_finished(Session* s, uint32_t now, bool ok) {
+    s->sweep_in_flight = false;
+    if(ok) {
+        s->sweeps_done++;
+        s->consecutive_timeouts = 0;
+        ap_table_expire(&s->table, KEEP_SCANS);
+    }
+    switch(s->state) {
+    case SessionScanning:
+        if(ok) {
+            s->state = SessionApList;
+        } else if(s->table.count) {
+            s->state = SessionApList; /* keep older results, show error text */
+        } else {
+            set_error(s, s->error[0] ? s->error : "Scan fehlgeschlagen");
+        }
+        break;
+    case SessionTracking:
+        if(s->mode == TrackModeCompat) {
+            int i = ok ? ap_table_find(&s->table, s->target) : -1;
+            if(i >= 0 && s->table.e[i].last_seen_scan == s->table.scan_no &&
+               s->table.e[i].ap.rssi != WRF_RSSI_INVALID) {
+                s->target_channel = s->table.e[i].ap.channel;
+                record(s, s->table.e[i].ap.rssi, now);
+            } else {
+                record(s, RSSI_NONE, now);
+            }
+            s->next_sweep_ms = now + s->cfg.track_interval_ms;
+        }
+        break;
+    case SessionStopping:
+        s->state = SessionApList;
+        break;
+    default:
+        break;
+    }
+}
+
+void session_on_line(Session* s, const char* line, uint32_t now) {
+    WrfLine l;
+    switch(wrf_parse_line(line, &l)) {
+    case WrfLineIdent:
+        s->ident = l.u.ident;
+        s->have_ident = true;
+        if(s->state == SessionProbing) s->state = SessionIdle;
+        break;
+    case WrfLineAp:
+        if(!s->sweep_in_flight) {
+            s->unknown_lines++;
+            break;
+        }
+        if(ap_table_upsert(&s->table, &l.u.ap, now) >= 0) s->scan_aps++;
+        break;
+    case WrfLineScanOk:
+        if(s->sweep_in_flight) sweep_finished(s, now, true);
+        break;
+    case WrfLineScanErr:
+        snprintf(s->last_fw_error, sizeof(s->last_fw_error), "SCAN:ERR%.38s", l.u.error);
+        snprintf(s->error, sizeof(s->error), "Board: Scan-Fehler");
+        if(s->sweep_in_flight) sweep_finished(s, now, false);
+        break;
+    case WrfLineRssi:
+        if(s->state == SessionTracking && s->mode == TrackModeFast &&
+           memcmp(l.u.rssi.bssid, s->target, 6) == 0) {
+            s->target_channel = l.u.rssi.channel;
+            s->fast_last_ms = now;
+            record(s, l.u.rssi.rssi, now);
+        }
+        break;
+    case WrfLineRssiEnd:
+        if(s->state == SessionTracking && s->mode == TrackModeFast) {
+            /* firmware ended the stream: continue with sweeps */
+            s->mode = TrackModeCompat;
+            s->next_sweep_ms = now;
+        }
+        break;
+    case WrfLineError:
+        snprintf(s->last_fw_error, sizeof(s->last_fw_error), "%s", l.u.error);
+        if(s->state == SessionTracking && s->mode == TrackModeFast) {
+            s->mode = TrackModeCompat; /* RSSI_START rejected: fall back */
+            s->next_sweep_ms = now;
+        }
+        break;
+    case WrfLineMalformed:
+        s->malformed_lines++;
+        break;
+    case WrfLineApExt:
+    case WrfLinePong:
+    case WrfLineUnknown:
+    default:
+        s->unknown_lines++;
+        break;
+    }
+}
+
+void session_tick(Session* s, uint32_t now) {
+    if(s->state == SessionProbing) {
+        if(now - s->probe_started_ms >= s->cfg.probe_timeout_ms) {
+            s->state = SessionIdle; /* no IDENT: continue in compat mode */
+        } else if(now - s->probe_last_ms >= s->cfg.probe_interval_ms) {
+            s->probe_last_ms = now;
+            tx(s, "HELLO\n");
+        }
+        return;
+    }
+
+    if(s->sweep_in_flight && now - s->sweep_started_ms >= s->cfg.sweep_timeout_ms *
+                                                             (s->cfg.scan_three_rounds ? 3u : 1u)) {
+        s->consecutive_timeouts++;
+        snprintf(s->error, sizeof(s->error), "Timeout: keine Antwort");
+        if(s->state == SessionTracking && s->consecutive_timeouts >= s->cfg.max_timeouts) {
+            s->sweep_in_flight = false;
+            record(s, RSSI_NONE, now);
+            set_error(s, "Board antwortet nicht");
+            return;
+        }
+        sweep_finished(s, now, false);
+    }
+
+    if(s->state == SessionTracking) {
+        if(s->mode == TrackModeCompat) {
+            if(!s->sweep_in_flight && (int32_t)(now - s->next_sweep_ms) >= 0) send_listap(s, now);
+        } else {
+            if(now - s->fast_last_ms >= s->cfg.fast_watchdog_ms) {
+                s->fast_last_ms = now;
+                record(s, RSSI_NONE, now);
+            }
+            if(now - s->fast_ping_ms >= s->cfg.fast_keepalive_ms) {
+                s->fast_ping_ms = now;
+                tx(s, "PING\n");
+            }
+        }
+    }
+}
+
+void session_set_interval(Session* s, uint32_t interval_ms) {
+    s->cfg.track_interval_ms = interval_ms;
+}
+
+void session_set_filter(Session* s, uint8_t window, RssiMode mode) {
+    s->cfg.filter_window = window;
+    s->cfg.filter_mode = mode;
+    /* re-init keeps nothing; only allowed outside tracking by the GUI */
+    if(s->state != SessionTracking) rssi_filter_init(&s->filter, window, mode, s->cfg.trend_hysteresis_db);
+}
+
+const char* session_state_name(SessionState st) {
+    switch(st) {
+    case SessionIdle:
+        return "IDLE";
+    case SessionProbing:
+        return "PROBING";
+    case SessionScanning:
+        return "SCANNING";
+    case SessionApList:
+        return "AP_LIST";
+    case SessionTracking:
+        return "TRACKING";
+    case SessionStopping:
+        return "STOPPING";
+    case SessionError:
+        return "ERROR";
+    }
+    return "?";
+}

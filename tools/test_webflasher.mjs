@@ -1,0 +1,114 @@
+// Runs the web flasher (site/js/amebad.js) against the protocol simulator (site/js/sim.js)
+// with the real images from dist/firmware. Checks the result byte for byte and that nothing
+// outside the three image regions was erased or written. Usage: node tools/test_webflasher.mjs
+// SPDX-License-Identifier: MIT
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import {
+  AmebaDFlasher, REGIONS, checksum32, buildErase, buildVerify, buildPacket, checksum8, validateImages,
+} from "../site/js/amebad.js";
+import { SimDevice, SimTransport } from "../site/js/sim.js";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const fw = (n) => new Uint8Array(readFileSync(join(root, "dist", "firmware", "wrf_bw16-0.1.0-" + n)));
+const images = REGIONS.map((r) => ({ data: fw(r.name) }));
+const loader = fw("imgtool_flashloader_amebad.bin");
+
+let pass = 0, fail = 0;
+const check = (cond, name) => {
+  if (cond) pass++;
+  else { fail++; console.log("FAIL: " + name); }
+};
+
+async function run(faults, opts = {}) {
+  const dev = new SimDevice({ idleSyncMs: 60, faults });
+  const before = dev.flash.slice();
+  const t = new SimTransport(dev);
+  await t.open();
+  const log = [];
+  const f = new AmebaDFlasher(t, { log: (s) => log.push(s) });
+  let res = null, err = null;
+  try {
+    res = await f.flash(images, loader, opts);
+  } catch (e) {
+    err = e;
+  }
+  dev.stop();
+  return { dev, before, res, err, log };
+}
+
+// --- packet encoding (against the byte layout in upload_image_tool.cpp)
+{
+  const e = buildErase(0x08006000, 675840);
+  check(e.length === 6 && e[0] === 0x17 && e[1] === 0x00 && e[2] === 0x60 && e[3] === 0x00 && e[4] === 165 && e[5] === 0, "erase layout");
+  const v = buildVerify(0x1ff000, 0x1000);
+  check(v.length === 7 && v[0] === 0x27 && v[1] === 0 && v[2] === 0xf0 && v[3] === 0x1f && v[4] === 0x00 && v[5] === 0x10 && v[6] === 0, "verify layout");
+  const p = buildPacket(0xff, 0x08000400, new Uint8Array(1024).fill(0xab));
+  check(p.length === 1032 && p[1] === 0xff && p[2] === 0x00 && p[3] === 0x00 && p[4] === 0x04 && p[6] === 0x08 && p[1031] === checksum8(p, 1031), "packet layout");
+  check(checksum32(Uint8Array.of(1, 0, 0, 0, 2, 0, 0, 0, 3)) === 6, "checksum32 with tail");
+  check(checksum32(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0)) === 0, "checksum32 wraps");
+  let threw = false;
+  try { validateImages([{ data: new Uint8Array(0x5000) }, images[1], images[2]]); } catch (e) { threw = true; }
+  check(threw, "oversized boot image rejected");
+  threw = false;
+  try { validateImages([images[0], images[1], { data: new Uint8Array(0x1f0000) }]); } catch (e) { threw = true; }
+  check(threw, "app reaching protected tail rejected");
+}
+
+// --- 1. normal run
+{
+  const { dev, before, res, err, log } = await run({});
+  check(!err, "flash succeeds" + (err ? ": " + err.message : ""));
+  check(res && res.verified, "checksums verified");
+  check(res && res.tailUnchanged === true, "tail sectors reported unchanged");
+  const allowed = [];
+  REGIONS.forEach((r, i) => {
+    const off = r.addr - 0x08000000;
+    const end = off + Math.ceil(images[i].data.length / 4096) * 4096;
+    allowed.push([off, end]);
+    const got = dev.flash.subarray(off, off + images[i].data.length);
+    check(Buffer.compare(Buffer.from(got), Buffer.from(images[i].data)) === 0, r.name + " written byte for byte");
+  });
+  const inAllowed = (o) => allowed.some(([a, b]) => o >= a && o < b);
+  let outside = 0;
+  for (let o = 0; o < dev.flash.length; o++) if (!inAllowed(o) && dev.flash[o] !== before[o]) outside++;
+  check(outside === 0, "no byte changed outside the three regions (" + outside + ")");
+  check(dev.erases.length === 3, "exactly three erase commands");
+  check(dev.erases.every((e) => e.off + e.size <= 0x1f0000), "no erase in the protected tail");
+  check(dev.writes.every((w) => inAllowed(w.off)), "all writes inside erased regions");
+  check(Buffer.compare(Buffer.from(dev.flash.subarray(0x1ff000, 0x200000)), Buffer.from(before.subarray(0x1ff000, 0x200000))) === 0, "UID sector 2 MB intact");
+  check(Buffer.compare(Buffer.from(dev.ram.subarray(0x82000, 0x82000 + loader.length)), Buffer.from(loader)) === 0, "flashloader in RAM");
+  check(dev.mode === "app", "device rebooted into the app");
+  console.log("  normal run: " + log.length + " log lines, " + dev.writes.length + " packets");
+}
+
+// --- 2. tail query refused -> abort BEFORE any erase
+{
+  const { dev, err } = await run({ refuseTailQuery: true });
+  check(err && /Pruefsumme|Antwort/.test(err.message), "refused tail query aborts");
+  check(dev.erases.length === 0 && dev.writes.length === 0, "nothing erased or written after refused tail query");
+}
+
+// --- 3. corrupted write is caught by verification
+{
+  const { err } = await run({ corruptWriteAt: 0x6000 + 1024 * 10 });
+  check(err && /Pruefsumme km0_km4_image2\.bin falsch/.test(err.message), "corrupted write detected");
+}
+
+// --- 4. NAK on a packet stops the run
+{
+  const { dev, err } = await run({ nakPacket: 7 });
+  check(err && /nicht bestaetigt/.test(err.message), "rejected packet stops the run");
+  check(dev.writes.length === 6, "no packet sent after the rejected one was accepted");
+}
+
+// --- 5. manual download mode without the strap: no answer -> clear error, nothing touched
+{
+  const { dev, err } = await run({}, { autoMode: false });
+  check(err && /Keine Antwort|Download-Modus/.test(err.message), "no download mode -> error");
+  check(dev.erases.length === 0, "nothing erased without download mode");
+}
+
+console.log(pass + " passed, " + fail + " failed");
+process.exit(fail ? 1 : 0);

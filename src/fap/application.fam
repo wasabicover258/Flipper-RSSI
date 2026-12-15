@@ -1,0 +1,24 @@
+# WiFi RSSI Finder – independent app, separate from the original 5Ghost WiFi Lab
+# (different appid, name and data directory: /ext/apps_data/wifi_rssi_finder/).
+App(
+    appid="wifi_rssi_finder",
+    name="WiFi RSSI Finder",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="wifi_rssi_finder_app",
+    stack_size=4 * 1024,
+    fap_category="GPIO",
+    fap_version="0.1",
+    fap_icon="wifi_rssi_finder.png",
+    fap_description="Passive dual-band AP overview and RSSI search aid for the 5Ghost BW16 board",
+    fap_author="WiFi RSSI Finder contributors",
+    # explicit list: keeps tests/ (host-only, has main()) out of the FAP
+    sources=[
+        "wifi_rssi_finder.c",
+        "protocol.c",
+        "ap_table.c",
+        "rssi_filter.c",
+        "session.c",
+        "uart_client.c",
+        "storage.c",
+    ],
+)

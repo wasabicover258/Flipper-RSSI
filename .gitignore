@@ -1,0 +1,18 @@
+build/
+src/fap/dist/
+src/fap/.vscode/
+.ufbt/
+*.exe
+*.pdb
+logs/
+# local tools and data (fetched by tools/build_firmware.ps1)
+tools/arduino-cli/*
+!tools/arduino-cli/arduino-cli.yaml
+# third-party original repository, cloned locally for the audit only
+legacy/
+# generated for GitHub Pages by tools/make_site.py
+site/files/
+# debug image, large
+dist/firmware/*.axf
+.claude/
+__pycache__/

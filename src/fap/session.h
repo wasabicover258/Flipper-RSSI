@@ -1,0 +1,119 @@
+/*
+ * WiFi RSSI Finder – board session state machine (pure C11, single-threaded).
+ *
+ * IDLE -> PROBING -> SCANNING -> AP_LIST -> TRACKING -> (STOPPING) -> AP_LIST
+ *                                   any -> ERROR
+ *
+ * The session never sends a command while a sweep is still running on the board
+ * (one command in flight at a time). The GUI layer feeds received lines and a
+ * periodic tick; the session emits commands through the send callback.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include "ap_table.h"
+#include "protocol.h"
+#include "rssi_filter.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    SessionIdle = 0,
+    SessionProbing,
+    SessionScanning,
+    SessionApList,
+    SessionTracking,
+    SessionStopping,
+    SessionError,
+} SessionState;
+
+typedef enum {
+    TrackModeCompat = 0, /* repeated LISTAP sweeps (original 5Ghost firmware) */
+    TrackModeFast, /* RSSI_START streaming (own firmware with feat=rssi_track) */
+} TrackMode;
+
+typedef void (*SessionSendFn)(const char* cmd, void* ctx);
+/* Called for every recorded measurement (raw may be RSSI_NONE). */
+typedef void (*SessionSampleFn)(const uint8_t bssid[6], uint16_t channel, int16_t raw, uint32_t t_ms, void* ctx);
+
+typedef struct {
+    uint32_t probe_interval_ms; /* HELLO retry */
+    uint32_t probe_timeout_ms; /* give up -> continue without ident */
+    uint32_t sweep_timeout_ms; /* LISTAP must finish within */
+    uint32_t track_interval_ms; /* pause between sweeps / expected sample period */
+    uint32_t fast_watchdog_ms; /* fast mode: record a miss after this silence */
+    uint32_t fast_keepalive_ms; /* fast mode: PING period */
+    uint8_t max_timeouts; /* consecutive sweep timeouts -> ERROR */
+    uint8_t filter_window;
+    RssiMode filter_mode;
+    uint8_t trend_hysteresis_db;
+    bool scan_three_rounds; /* "LISTAP 3" instead of "LISTAP" (needs fw >= 2.8.0) */
+    bool allow_fast_mode;
+} SessionConfig;
+
+typedef struct {
+    SessionConfig cfg;
+    SessionState state;
+    SessionSendFn send;
+    SessionSampleFn on_sample;
+    void* ctx;
+
+    WrfIdent ident;
+    bool have_ident;
+    uint32_t probe_started_ms;
+    uint32_t probe_last_ms;
+
+    ApTable table;
+    uint16_t scan_aps; /* AP lines accepted in the running/last sweep */
+    uint16_t malformed_lines;
+    uint16_t unknown_lines;
+
+    bool sweep_in_flight;
+    uint32_t sweep_started_ms;
+    bool scan_pending; /* GUI asked for a scan while a sweep was still running */
+    uint32_t next_sweep_ms;
+    uint8_t consecutive_timeouts;
+    uint32_t sweeps_done;
+
+    TrackMode mode;
+    uint8_t target[6];
+    uint16_t target_channel;
+    bool target_set;
+    RssiFilter filter;
+    uint32_t fast_last_ms;
+    uint32_t fast_ping_ms; /* keep-alive: own firmware ends streams after 60 s of silence */
+
+    char error[WRF_ERR_MAX];
+    char last_fw_error[WRF_ERR_MAX];
+} Session;
+
+void session_default_config(SessionConfig* cfg);
+void session_init(Session* s, const SessionConfig* cfg, SessionSendFn send, SessionSampleFn on_sample, void* ctx);
+
+/* Send HELLO and wait for IDENT (non-fatal if none arrives). */
+void session_probe(Session* s, uint32_t now_ms);
+/* Start a fresh AP scan (deferred if a sweep is still running). */
+void session_start_scan(Session* s, uint32_t now_ms);
+/* Track the AP at table index idx. Returns false if idx is invalid. */
+bool session_track(Session* s, uint16_t idx, uint32_t now_ms);
+/* Leave tracking/scanning. Running sweeps finish in the background. */
+void session_stop(Session* s, uint32_t now_ms);
+/* Final teardown before the UART is closed. */
+void session_shutdown(Session* s);
+
+void session_on_line(Session* s, const char* line, uint32_t now_ms);
+void session_tick(Session* s, uint32_t now_ms);
+
+/* Only updated config fields that are safe to change at runtime. */
+void session_set_interval(Session* s, uint32_t interval_ms);
+void session_set_filter(Session* s, uint8_t window, RssiMode mode);
+
+bool session_fast_mode_available(const Session* s);
+const char* session_state_name(SessionState st);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,106 @@
+/*
+ * WiFi RSSI Finder – UART line protocol (pure C11, no Flipper SDK dependency).
+ *
+ * Understands two dialects:
+ *  - "compat": the documented responses of the original 5Ghost board firmware
+ *    (IDENT:, AP:, APX:, SCAN:OK, ERR:), see docs/PHASE0_AUDIT.md section 5.
+ *  - "wrf/2": the protocol of our own firmware, see docs/PROTOCOL.md.
+ *
+ * All parsers are bounded, never trust lengths from the wire and reject
+ * malformed lines instead of guessing.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WRF_LINE_MAX     256u /* longer lines are dropped by the UART client */
+#define WRF_SSID_MAX     32u /* 802.11 limit, bytes */
+#define WRF_SSID_BUF     (WRF_SSID_MAX + 1u)
+#define WRF_FW_VER_MAX   16u
+#define WRF_BRAND_MAX    16u
+#define WRF_FEAT_MAX     64u
+#define WRF_ERR_MAX      48u
+#define WRF_RSSI_INVALID INT16_MIN /* never confuse "no value" with 0 dBm */
+
+typedef enum {
+    WrfLineUnknown = 0, /* well-formed but not ours: ignore */
+    WrfLineMalformed, /* recognised prefix but invalid content */
+    WrfLineIdent,
+    WrfLineAp,
+    WrfLineApExt, /* APX: – parsed but currently only informational */
+    WrfLineScanOk,
+    WrfLineScanErr,
+    WrfLineRssi, /* wrf/2 only */
+    WrfLineRssiEnd, /* wrf/2 only */
+    WrfLinePong, /* wrf/2 only */
+    WrfLineError,
+} WrfLineType;
+
+typedef struct {
+    char brand[WRF_BRAND_MAX];
+    char fw[WRF_FW_VER_MAX];
+    int proto; /* -1 if absent */
+    char caps[WRF_FEAT_MAX]; /* original single-letter caps, informational */
+    char feat[WRF_FEAT_MAX]; /* wrf/2 comma separated feature words */
+} WrfIdent;
+
+typedef struct {
+    uint8_t bssid[6];
+    char ssid[WRF_SSID_BUF]; /* printable ASCII only, '?' substitutes others */
+    bool hidden; /* SSID empty on the wire */
+    uint16_t channel; /* 1..196 */
+    uint32_t security; /* Realtek bitmask as reported */
+    int16_t rssi; /* dBm, WRF_RSSI_INVALID if not plausible */
+    int8_t pmf; /* -1 unknown, 0 off, 1 capable, 2 required */
+} WrfAp;
+
+typedef struct {
+    uint8_t bssid[6];
+    uint16_t channel;
+    int16_t rssi; /* WRF_RSSI_INVALID if the firmware reported "no frame" */
+    uint32_t fw_ms; /* firmware timestamp, 0 if absent */
+} WrfRssi;
+
+typedef struct {
+    WrfLineType type;
+    union {
+        WrfIdent ident;
+        WrfAp ap;
+        WrfRssi rssi;
+        char error[WRF_ERR_MAX]; /* text after "ERR:" / "SCAN:ERR" */
+    } u;
+} WrfLine;
+
+/* Classify and parse one line (without trailing '\n'; a trailing '\r' is tolerated). */
+WrfLineType wrf_parse_line(const char* line, WrfLine* out);
+
+/* "AA:BB:CC:DD:EE:FF" or "AABBCCDDEEFF" (either case) -> 6 bytes. */
+bool wrf_parse_mac(const char* s, size_t len, uint8_t mac[6]);
+/* Writes "AA:BB:CC:DD:EE:FF" (18 bytes incl. NUL). */
+void wrf_format_mac(const uint8_t mac[6], char out[18]);
+
+/* True if the ident advertises a wrf/2 feature word (e.g. "rssi_track"). */
+bool wrf_ident_has_feat(const WrfIdent* id, const char* word);
+
+/* Band helper: channel > 14 is 5 GHz on this hardware (see audit). */
+static inline bool wrf_channel_is_5ghz(uint16_t ch) {
+    return ch > 14;
+}
+
+/* Short security label for a Realtek security bitmask ("OPEN", "WPA2", "WPA3", ...). */
+const char* wrf_security_label(uint32_t security);
+
+/* Build "RSSI_START <bssid> <ch>\n" into buf. Returns length or 0 on overflow. */
+size_t wrf_cmd_rssi_start(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel);
+
+#ifdef __cplusplus
+}
+#endif

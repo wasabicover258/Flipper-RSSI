@@ -1,0 +1,8 @@
+# Project-local arduino-cli config: does not touch the user's own Arduino15 folder.
+board_manager:
+  additional_urls:
+    - https://github.com/Ameba-AIoT/ameba-arduino-d/raw/master/Arduino_package/package_realtek_amebad_index.json
+directories:
+  data: ./data
+  downloads: ./data/staging
+  user: ./user
