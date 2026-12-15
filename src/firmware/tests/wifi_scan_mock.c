@@ -5,6 +5,8 @@
  */
 #include "wifi_scan_mock.h"
 
+#include "../beacon_parse.h"
+
 #include <string.h>
 
 MockRadio g_mock;
@@ -77,6 +79,11 @@ void wifi_sta_stop(void) {
 
 void mock_radio_frame(const uint8_t* frame, size_t len, int8_t rssi, uint32_t now_ms) {
     if(g_mock.sta_on) sta_track_frame(&g_mock.sta, frame, len, rssi, now_ms);
+    uint8_t ta[6];
+    if(g_mock.tracking && wrf_frame_ta(frame, len, ta) && memcmp(ta, g_mock.track, 6) == 0) {
+        g_mock.frame_sum += rssi;
+        g_mock.frame_n++;
+    }
 }
 
 void mock_build_hdr(uint8_t out[24], uint8_t fc0, uint8_t fc1, const uint8_t a1[6], const uint8_t a2[6], const uint8_t a3[6]) {
@@ -97,10 +104,18 @@ bool wifi_rssi_start(const uint8_t bssid[6], uint16_t channel) {
     (void)channel;
     memcpy(g_mock.track, bssid, 6);
     g_mock.tracking = true;
+    g_mock.frame_sum = 0;
+    g_mock.frame_n = 0;
     return true;
 }
 
 bool wifi_rssi_read(int16_t* rssi) {
+    if(g_mock.tracking && g_mock.frame_n) { /* injected frames take precedence over next_rssi */
+        *rssi = (int16_t)(g_mock.frame_sum / (int32_t)g_mock.frame_n);
+        g_mock.frame_sum = 0;
+        g_mock.frame_n = 0;
+        return true;
+    }
     if(!g_mock.tracking || g_mock.next_rssi_missing) return false;
     *rssi = g_mock.next_rssi;
     return true;

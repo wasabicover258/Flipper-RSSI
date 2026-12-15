@@ -1,24 +1,25 @@
 /*
  * WiFi RSSI Finder – screen renderers. See views.h and docs/UI.md.
- * Texts are ASCII only: the built-in Flipper fonts have no umlauts.
+ * Texts are ASCII only: the built-in Flipper fonts have no accented characters.
  * SPDX-License-Identifier: MIT
  */
 #include "views.h"
 
+#include "beep.h"
+
 #include <stdio.h>
 #include <string.h>
 
-#define STA_SUB_BL  19 /* baseline of the sub header line in the station list */
-#define STA_LIST_Y  21 /* first station row */
-#define STA_ROWS    3
-#define DETAIL_BL0  20 /* first detail row baseline */
+#define STA_SUB_BL   19 /* baseline of the sub header line in the station list */
+#define STA_LIST_Y   21 /* first station row */
+#define STA_ROWS     3
+#define DETAIL_BL0   20 /* first detail row baseline */
 #define DETAIL_PITCH 9
-#define RSSI_STALE_MS 3000u
 
 /* ---------------- helpers ---------------- */
 
 void view_ssid(const WrfAp* ap, char* out, size_t size) {
-    snprintf(out, size, "%s", ap->hidden || !ap->ssid[0] ? "<versteckt>" : ap->ssid);
+    snprintf(out, size, "%s", ap->hidden || !ap->ssid[0] ? "<hidden>" : ap->ssid);
 }
 
 void view_age(uint32_t ms, char* out, size_t size) {
@@ -30,10 +31,14 @@ void view_age(uint32_t ms, char* out, size_t size) {
 
 void view_board_label(const UiCtx* x, char* out, size_t size) {
     const Session* s = x->s;
-    if(x->ui->uart_unavailable) snprintf(out, size, "USART belegt");
-    else if(s->state == SessionProbing) snprintf(out, size, "suche Board");
-    else if(!s->have_ident) snprintf(out, size, "kein IDENT");
+    if(x->ui->uart_unavailable) snprintf(out, size, "USART busy");
+    else if(s->state == SessionProbing) snprintf(out, size, "probing");
+    else if(!s->have_ident) snprintf(out, size, "no IDENT");
     else snprintf(out, size, "%.6s %.8s", s->ident.brand, s->ident.fw);
+}
+
+void view_station_title(const uint8_t mac[6], char* out, size_t size) {
+    snprintf(out, size, "STA %02X:%02X:%02X", mac[3], mac[4], mac[5]);
 }
 
 static const char* band(uint16_t ch) {
@@ -41,7 +46,7 @@ static const char* band(uint16_t ch) {
 }
 
 static const char* sort_name(ApSort s) {
-    return s == ApSortSsid ? "A-Z" : (s == ApSortChannel ? "Kanal" : "Signal");
+    return s == ApSortSsid ? "A-Z" : (s == ApSortChannel ? "Channel" : "Signal");
 }
 
 static UiMark sta_mark(StaAssoc a) {
@@ -83,7 +88,7 @@ int view_detail_index(const UiCtx* x) {
 }
 
 static void no_uart(Canvas* c) {
-    ui_message(c, "USART belegt", "Andere GPIO-App beenden,", "dann diese App neu starten.");
+    ui_message(c, "USART busy", "Close the other GPIO app,", "then start this app again.");
 }
 
 /* ---------------- menu ---------------- */
@@ -94,7 +99,7 @@ void view_menu(Canvas* c, const UiCtx* x) {
     ui_status_bar(c, "WiFi RSSI Finder", board);
     UiState* ui = x->ui;
     static const char* const items[MenuCount] = {
-        "WLAN-Scan starten", "Netze / Suche", "Kanalbelegung", "Board-Info", "Einstellungen", "Hinweise"};
+        "Scan WiFi", "Networks / Search", "Channel map", "Board info", "Settings", "Help"};
     ui_list_scroll(ui->menu_sel, MenuCount, UI_LIST_ROWS, &ui->menu_top);
     for(int r = 0; r < UI_LIST_ROWS; r++) {
         uint16_t i = ui->menu_top + r;
@@ -104,42 +109,42 @@ void view_menu(Canvas* c, const UiCtx* x) {
         ui_list_row(c, r, i == ui->menu_sel, items[i], right);
     }
     ui_scrollbar(c, ui->menu_top, UI_LIST_ROWS, MenuCount);
-    ui_hint_bar(c, UiKeyOk, "Oeffnen", UiKeyBack, "Ende");
+    ui_hint_bar(c, UiKeyOk, "Open", UiKeyBack, "Exit");
 }
 
 /* ---------------- scan ---------------- */
 
 void view_scan(Canvas* c, const UiCtx* x) {
     const Session* s = x->s;
-    ui_status_bar(c, "WLAN-Scan", "2.4+5 GHz");
+    ui_status_bar(c, "WiFi scan", "2.4+5 GHz");
     if(x->ui->uart_unavailable) {
         no_uart(c);
-        ui_hint_bar(c, UiKeyBack, "Zurueck", UiKeyNone, NULL);
+        ui_hint_bar(c, UiKeyBack, "Back", UiKeyNone, NULL);
         return;
     }
     if(s->state == SessionError) {
-        ui_message(c, "Scan fehlgeschlagen", s->error, NULL);
-        ui_hint_bar(c, UiKeyOk, "Nochmal", UiKeyBack, "Zurueck");
+        ui_message(c, "Scan failed", s->error, NULL);
+        ui_hint_bar(c, UiKeyOk, "Retry", UiKeyBack, "Back");
         return;
     }
-    ui_status_activity(c, 58, x->now);
+    ui_status_activity(c, 50, x->now);
     uint32_t el = x->now - x->ui->scan_started;
     uint32_t expect = (s->cfg.scan_three_rounds ? 3u : 1u) * 11000u; /* 38 channels x 280 ms dwell */
     canvas_set_font(c, FontSecondary);
-    canvas_draw_str(c, UI_MARGIN, 21, "Hoert passiv alle Kanaele ab");
+    canvas_draw_str(c, UI_MARGIN, 21, "Listening on all channels");
     /* time bar: elapsed against the typical sweep time, not a progress claim */
     int w = UI_W - 2 * UI_MARGIN;
     canvas_draw_frame(c, UI_MARGIN, 25, (size_t)w, 7);
     uint32_t fill = el >= expect ? (uint32_t)(w - 4) : el * (uint32_t)(w - 4) / expect;
     if(fill) canvas_draw_box(c, UI_MARGIN + 2, 27, fill, 3);
     char b[40];
-    snprintf(b, sizeof(b), "%lus von ca. %lus", (unsigned long)(el / 1000u), (unsigned long)(expect / 1000u));
+    snprintf(b, sizeof(b), "%lus of approx. %lus", (unsigned long)(el / 1000u), (unsigned long)(expect / 1000u));
     canvas_draw_str(c, UI_MARGIN, 41, b);
     char board[24];
     view_board_label(x, board, sizeof(board));
     snprintf(b, sizeof(b), "Board: %s", board);
     ui_detail_row(c, 50, b, "");
-    ui_hint_bar(c, UiKeyBack, "Abbrechen", UiKeyNone, NULL);
+    ui_hint_bar(c, UiKeyBack, "Cancel", UiKeyNone, NULL);
 }
 
 /* ---------------- AP list ---------------- */
@@ -150,11 +155,11 @@ void view_ap_list(Canvas* c, const UiCtx* x) {
     const ApTable* t = &s->table;
     char hdr[24];
     snprintf(hdr, sizeof(hdr), "%u | %s", t->count, sort_name(ui->sort));
-    ui_status_bar(c, s->state == SessionStopping ? "Netze (warte)" : "Netze", hdr);
-    if(s->state == SessionStopping) ui_status_activity(c, 50, x->now);
+    ui_status_bar(c, s->state == SessionStopping ? "Networks (wait)" : "Networks", hdr);
+    if(s->state == SessionStopping) ui_status_activity(c, 58, x->now);
     if(t->count == 0) {
-        ui_message(c, "Keine Netze", "Noch kein Scan oder nichts", "empfangen.");
-        ui_hint_bar(c, UiKeyOk, "Scan", UiKeyBack, "Menue");
+        ui_message(c, "No networks", "No scan yet or nothing", "received.");
+        ui_hint_bar(c, UiKeyOk, "Scan", UiKeyBack, "Menu");
         return;
     }
     /* keep the cursor on the same BSSID across re-sorting and new scans */
@@ -177,7 +182,7 @@ void view_ap_list(Canvas* c, const UiCtx* x) {
         ui_list_row(c, r, i == ui->list_sel, name, right);
     }
     ui_scrollbar(c, ui->list_top, UI_LIST_ROWS, t->count);
-    ui_hint_bar(c, UiKeyOk, "Details", UiKeyLeftRight, "Sortieren");
+    ui_hint_bar(c, UiKeyOk, "Details", UiKeyLeftRight, "Sort");
 }
 
 /* ---------------- AP details ---------------- */
@@ -187,8 +192,8 @@ void view_ap_detail(Canvas* c, const UiCtx* x) {
     int i = view_detail_index(x);
     if(i < 0) {
         ui_status_bar(c, "Details", NULL);
-        ui_message(c, "Netz nicht mehr", "in der Liste.", NULL);
-        ui_hint_bar(c, UiKeyBack, "Zurueck", UiKeyNone, NULL);
+        ui_message(c, "Network no longer", "in the list.", NULL);
+        ui_hint_bar(c, UiKeyBack, "Back", UiKeyNone, NULL);
         return;
     }
     const WrfAp* ap = &s->table.e[i].ap;
@@ -202,23 +207,23 @@ void view_ap_detail(Canvas* c, const UiCtx* x) {
     wrf_format_mac(ap->bssid, mac);
     ui_detail_row(c, DETAIL_BL0, "BSSID", mac);
     snprintf(b, sizeof(b), "%u (%s)", ap->channel, wrf_channel_is_5ghz(ap->channel) ? "5 GHz" : "2.4 GHz");
-    ui_detail_row(c, DETAIL_BL0 + DETAIL_PITCH, "Kanal", b);
-    const char* pmf = ap->pmf >= 2 ? " PMF Pfl." : (ap->pmf == 1 ? " PMF opt." : "");
+    ui_detail_row(c, DETAIL_BL0 + DETAIL_PITCH, "Channel", b);
+    const char* pmf = ap->pmf >= 2 ? " PMF req." : (ap->pmf == 1 ? " PMF opt." : "");
     snprintf(b, sizeof(b), "%s%s", wrf_security_label(ap->security), pmf);
-    ui_detail_row(c, DETAIL_BL0 + 2 * DETAIL_PITCH, "Schutz", b);
+    ui_detail_row(c, DETAIL_BL0 + 2 * DETAIL_PITCH, "Security", b);
     bool sta_ok = session_sta_available(s);
     if(!sta_ok) {
-        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stationen", "FW 0.2 noetig");
-    } else if(memcmp(s->sta_bssid, ap->bssid, 6) == 0 && s->sta_have_status) {
-        snprintf(b, sizeof(b), "%u beobachtet", s->sta.count);
-        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stationen", b);
+        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stations", "needs FW 0.2");
+    } else if(s->sta_valid && memcmp(s->sta_bssid, ap->bssid, 6) == 0 && s->sta_have_status) {
+        snprintf(b, sizeof(b), "%u seen", s->sta.count);
+        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stations", b);
     } else {
-        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stationen", "nicht gesucht");
+        ui_detail_row(c, DETAIL_BL0 + 3 * DETAIL_PITCH, "Stations", "not scanned");
     }
-    ui_hint_bar(c, UiKeyOk, "RSSI-Suche", sta_ok ? UiKeyRight : UiKeyNone, sta_ok ? "Stationen" : NULL);
+    ui_hint_bar(c, UiKeyOk, "Search", sta_ok ? UiKeyRight : UiKeyNone, sta_ok ? "Stations" : NULL);
 }
 
-/* ---------------- RSSI tracking ---------------- */
+/* ---------------- RSSI search ---------------- */
 
 static void draw_trend(Canvas* c, int x, int y, RssiTrend tr) {
     switch(tr) {
@@ -241,14 +246,19 @@ static void draw_trend(Canvas* c, int x, int y, RssiTrend tr) {
 static const char* trend_word(RssiTrend tr) {
     switch(tr) {
     case RssiTrendUp:
-        return "staerker";
+        return "stronger";
     case RssiTrendDown:
-        return "schwaecher";
+        return "weaker";
     case RssiTrendFlat:
-        return "gleich";
+        return "steady";
     default:
-        return "Trend ?";
+        return "trend ?";
     }
+}
+
+static void track_title(const UiCtx* x, char* out, size_t size) {
+    if(x->s->target_is_station) view_station_title(x->s->target, out, size);
+    else snprintf(out, size, "%s", x->ui->target_ssid);
 }
 
 static void track_graph(Canvas* c, const UiCtx* x) {
@@ -256,7 +266,7 @@ static void track_graph(Canvas* c, const UiCtx* x) {
     char b[24];
     if(f->smoothed == RSSI_NONE) snprintf(b, sizeof(b), "-- dBm");
     else snprintf(b, sizeof(b), "%d dBm", f->smoothed);
-    ui_status_bar(c, "Verlauf", b);
+    ui_status_bar(c, x->s->target_is_station ? "History STA" : "History", b);
     const int x0 = 20, yt = 12, h = 40, lo = -100, hi = -30;
     canvas_set_font(c, FontSecondary);
     canvas_draw_str(c, 0, yt + 6, "-30");
@@ -284,7 +294,7 @@ static void track_graph(Canvas* c, const UiCtx* x) {
         px = gx;
         py = gy;
     }
-    ui_hint_bar(c, UiKeyUpDown, "Wert", UiKeyNone, ". = nicht gesehen");
+    ui_hint_bar(c, UiKeyUpDown, "Value", UiKeyNone, ". = not seen");
 }
 
 void view_track(Canvas* c, const UiCtx* x) {
@@ -294,17 +304,18 @@ void view_track(Canvas* c, const UiCtx* x) {
         return;
     }
     const RssiFilter* f = &s->filter;
-    char mode[24];
+    char title[WRF_SSID_BUF + 8], mode[24];
+    track_title(x, title, sizeof(title));
     snprintf(mode, sizeof(mode), "ch%u %s", s->target_channel, s->mode == TrackModeFast ? "2/s" : "1/11s");
-    ui_status_bar(c, x->ui->target_ssid, mode);
+    ui_status_bar(c, title, mode);
     if(s->state == SessionError) {
-        ui_message(c, "Keine Messung", s->error, NULL);
-        ui_hint_bar(c, UiKeyBack, "Zur Liste", UiKeyNone, NULL);
+        ui_message(c, "No measurement", s->error, NULL);
+        ui_hint_bar(c, UiKeyBack, "Back", UiKeyNone, NULL);
         return;
     }
     char b[32];
     uint32_t age = rssi_filter_age_ms(f, x->now);
-    bool stale = age == UINT32_MAX || age > RSSI_STALE_MS;
+    bool stale = age == UINT32_MAX || !beep_value_usable(age, s->target_is_station);
 
     /* big value */
     canvas_set_font(c, FontBigNumbers);
@@ -314,7 +325,7 @@ void view_track(Canvas* c, const UiCtx* x) {
     int bw = canvas_string_width(c, b);
     canvas_set_font(c, FontSecondary);
     canvas_draw_str(c, UI_MARGIN + bw + 2, 32, "dBm");
-    if(stale && f->smoothed != RSSI_NONE) ui_tag(c, UI_MARGIN + bw + 2, 23, "ALT");
+    if(stale && f->smoothed != RSSI_NONE) ui_tag(c, UI_MARGIN + bw + 2, 23, "OLD");
 
     /* right column: trend and peak */
     draw_trend(c, UI_W - 8, 17, f->trend);
@@ -327,15 +338,16 @@ void view_track(Canvas* c, const UiCtx* x) {
 
     char mac[18];
     wrf_format_mac(s->target, mac);
-    if(age == UINT32_MAX) snprintf(b, sizeof(b), "kein Wert");
+    if(age == UINT32_MAX) snprintf(b, sizeof(b), s->target_is_station ? "waiting" : "no value");
     else {
         char a[12];
         view_age(age, a, sizeof(a));
-        snprintf(b, sizeof(b), "vor %s", a);
+        snprintf(b, sizeof(b), "%s ago", a);
     }
     canvas_draw_str(c, UI_MARGIN, 51, mac);
     canvas_draw_str_aligned(c, UI_W - UI_MARGIN, 51, AlignRight, AlignBottom, b);
-    ui_hint_bar(c, UiKeyOk, "Peak 0", UiKeyUpDown, x->ui->csv_active ? "Verlauf CSV" : "Verlauf");
+    ui_hint_bar(c, UiKeyOk, x->ui->csv_active ? "Peak 0 CSV" : "Peak 0", UiKeyLeftRight,
+                x->ui->sound ? "Sound on" : "Sound off");
 }
 
 /* ---------------- stations ---------------- */
@@ -346,29 +358,29 @@ static void sta_subheader(Canvas* c, const UiCtx* x) {
     canvas_set_font(c, FontSecondary);
     switch(s->sta_run) {
     case StaRunWaiting:
-        snprintf(b, sizeof(b), "startet, Kanal %u", s->sta_channel);
+        snprintf(b, sizeof(b), "starting, channel %u", s->sta_channel);
         break;
     case StaRunNoResponse:
-        ui_tag(c, UI_MARGIN, STA_SUB_BL, "KEINE ANTWORT");
+        ui_tag(c, UI_MARGIN, STA_SUB_BL, "NO RESPONSE");
         canvas_draw_str_aligned(c, UI_W - UI_MARGIN, STA_SUB_BL, AlignRight, AlignBottom, "Board?");
         return;
     case StaRunEnded:
-        snprintf(b, sizeof(b), "beendet vom Board");
+        snprintf(b, sizeof(b), "ended by the board");
         break;
     case StaRunRejected:
-        snprintf(b, sizeof(b), "abgelehnt: %.20s", s->last_fw_error);
+        snprintf(b, sizeof(b), "rejected: %.20s", s->last_fw_error);
         break;
     default:
         view_age(s->sta_status.elapsed_ms, a, sizeof(a));
-        snprintf(b, sizeof(b), "Kanal %u | %s | %lu Fr.", s->sta_channel, a, (unsigned long)s->sta_status.frames_bss);
+        snprintf(b, sizeof(b), "Ch %u | %s | %lu fr", s->sta_channel, a, (unsigned long)s->sta_status.frames_bss);
         break;
     }
     char t[40];
     bool full = s->sta_status.full_drops > 0 || s->sta.dropped > 0;
     int tw = 0;
     if(full) {
-        tw = canvas_string_width(c, "VOLL") + 4;
-        ui_tag(c, UI_W - UI_MARGIN - tw, STA_SUB_BL, "VOLL");
+        tw = canvas_string_width(c, "FULL") + 4;
+        ui_tag(c, UI_W - UI_MARGIN - tw, STA_SUB_BL, "FULL");
         tw += 3;
     }
     ui_fit(c, b, UI_W - 2 * UI_MARGIN - tw, t, sizeof(t));
@@ -380,8 +392,8 @@ void view_stations(Canvas* c, const UiCtx* x) {
     UiState* ui = x->ui;
     uint16_t vis = view_sta_visible(x);
     char right[32], title[40];
-    if(ui->sta_only_likely) snprintf(right, sizeof(right), "%u/%u zugeordn.", vis, s->sta.count);
-    else snprintf(right, sizeof(right), "%u gesehen", s->sta.count);
+    if(ui->sta_only_likely) snprintf(right, sizeof(right), "%u/%u assoc.", vis, s->sta.count);
+    else snprintf(right, sizeof(right), "%u seen", s->sta.count);
     snprintf(title, sizeof(title), "%s", ui->sta_ssid);
     ui_status_bar(c, title, right);
     sta_subheader(c, x);
@@ -390,15 +402,15 @@ void view_stations(Canvas* c, const UiCtx* x) {
     if(vis == 0) {
         canvas_set_font(c, FontSecondary);
         if(s->sta.count && ui->sta_only_likely) {
-            canvas_draw_str_aligned(c, UI_W / 2, 34, AlignCenter, AlignBottom, "Keine mit Datenverkehr.");
-            canvas_draw_str_aligned(c, UI_W / 2, 44, AlignCenter, AlignBottom, "Filter: Links/Rechts");
+            canvas_draw_str_aligned(c, UI_W / 2, 34, AlignCenter, AlignBottom, "None with data traffic.");
+            canvas_draw_str_aligned(c, UI_W / 2, 44, AlignCenter, AlignBottom, "Filter: Left/Right");
         } else if(s->sta_run == StaRunActive || s->sta_run == StaRunWaiting) {
-            canvas_draw_str_aligned(c, UI_W / 2, 34, AlignCenter, AlignBottom, "Noch keine Stationen gesehen.");
-            canvas_draw_str_aligned(c, UI_W / 2, 44, AlignCenter, AlignBottom, "Geraete senden oft selten.");
+            canvas_draw_str_aligned(c, UI_W / 2, 34, AlignCenter, AlignBottom, "No stations seen yet.");
+            canvas_draw_str_aligned(c, UI_W / 2, 44, AlignCenter, AlignBottom, "Devices often send rarely.");
         } else {
-            canvas_draw_str_aligned(c, UI_W / 2, 39, AlignCenter, AlignBottom, "Keine Stationen.");
+            canvas_draw_str_aligned(c, UI_W / 2, 39, AlignCenter, AlignBottom, "No stations.");
         }
-        ui_hint_bar(c, UiKeyBack, "Stopp", UiKeyLeftRight, ui->sta_only_likely ? "Alle" : "Filter");
+        ui_hint_bar(c, UiKeyBack, "Stop", UiKeyLeftRight, ui->sta_only_likely ? "All" : "Filter");
         return;
     }
     /* keep the cursor on the same MAC while rows are added */
@@ -430,7 +442,7 @@ void view_stations(Canvas* c, const UiCtx* x) {
         ui_row(c, STA_LIST_Y + r * UI_ROW_H, row == ui->sta_sel, sta_mark(sta_assess(e)), mac, right);
     }
     ui_scrollbar_at(c, STA_LIST_Y, STA_ROWS * UI_ROW_H, ui->sta_top, STA_ROWS, vis);
-    ui_hint_bar(c, UiKeyOk, "Details", UiKeyLeftRight, ui->sta_only_likely ? "Alle" : "Filter");
+    ui_hint_bar(c, UiKeyOk, "Details", UiKeyLeftRight, ui->sta_only_likely ? "All" : "Filter");
 }
 
 /* ---------------- station details ---------------- */
@@ -439,29 +451,29 @@ static void sta_detail_line(const UiCtx* x, const StaInfo* e, int line, const ch
     char a[12];
     switch(line) {
     case 0:
-        *label = "Bezug";
+        *label = "Status";
         snprintf(v, vs, "%s", sta_assoc_short(sta_assess(e)));
         break;
     case 1:
-        *label = "Verbind.";
-        snprintf(v, vs, "unbekannt (passiv)");
+        *label = "Link";
+        snprintf(v, vs, "unknown (passive)");
         break;
     case 2:
-        *label = "Zuletzt";
+        *label = "Last seen";
         view_age(x->now - e->last_ms, a, sizeof(a));
-        snprintf(v, vs, "vor %s", a);
+        snprintf(v, vs, "%s ago", a);
         break;
     case 3:
-        *label = "Zuerst";
+        *label = "First seen";
         view_age(x->now - e->first_ms, a, sizeof(a));
-        snprintf(v, vs, "vor %s", a);
+        snprintf(v, vs, "%s ago", a);
         break;
     case 4:
         *label = "RSSI";
-        if(e->rssi == WRF_RSSI_INVALID) snprintf(v, vs, "nicht verfuegbar");
+        if(e->rssi == WRF_RSSI_INVALID) snprintf(v, vs, "not available");
         else {
             view_age(x->now - e->rssi_ms, a, sizeof(a));
-            snprintf(v, vs, "%s%d dBm (vor %s)", sta_rssi_fresh(e, x->now) ? "" : "alt: ", e->rssi, a);
+            snprintf(v, vs, "%s%d dBm (%s ago)", sta_rssi_fresh(e, x->now) ? "" : "old: ", e->rssi, a);
         }
         break;
     case 5:
@@ -471,21 +483,21 @@ static void sta_detail_line(const UiCtx* x, const StaInfo* e, int line, const ch
     case 6: {
         char fl[7];
         sta_flags_string(e->flags, fl);
-        *label = "Belege";
+        *label = "Evidence";
         snprintf(v, vs, "%s", fl);
         break;
     }
     case 7:
-        *label = "Kanal";
-        snprintf(v, vs, "%u (wie AP)", x->s->sta_channel);
+        *label = "Channel";
+        snprintf(v, vs, "%u (same as AP)", x->s->sta_channel);
         break;
     case 8:
         *label = "MAC";
-        snprintf(v, vs, "%s", sta_mac_is_random(e->mac) ? "zufaellig/lokal" : "global");
+        snprintf(v, vs, "%s", sta_mac_is_random(e->mac) ? "random/local" : "global");
         break;
     default:
-        *label = "Herst.";
-        snprintf(v, vs, "keine OUI-Daten");
+        *label = "Vendor";
+        snprintf(v, vs, "no OUI data");
         break;
     }
 }
@@ -498,8 +510,8 @@ void view_sta_detail(Canvas* c, const UiCtx* x) {
     wrf_format_mac(ui->sta_detail_mac, mac);
     ui_status_bar(c, mac, NULL);
     if(i < 0) {
-        ui_message(c, "Station entfernt", "(5 min nicht gesehen)", NULL);
-        ui_hint_bar(c, UiKeyBack, "Zurueck", UiKeyNone, NULL);
+        ui_message(c, "Station removed", "(not seen for 5 min)", NULL);
+        ui_hint_bar(c, UiKeyBack, "Back", UiKeyNone, NULL);
         return;
     }
     const StaInfo* e = &s->sta.e[i];
@@ -512,7 +524,8 @@ void view_sta_detail(Canvas* c, const UiCtx* x) {
         ui_detail_row(c, DETAIL_BL0 + r * DETAIL_PITCH, label, v);
     }
     ui_scrollbar_at(c, UI_TOP, 4 * DETAIL_PITCH + 2, ui->sta_detail_scroll, STA_DETAIL_VISIBLE, STA_DETAIL_LINES);
-    ui_hint_bar(c, UiKeyUpDown, "Blaettern", UiKeyOk, "Legende");
+    bool can_search = session_fast_mode_available(s);
+    ui_hint_bar(c, can_search ? UiKeyOk : UiKeyNone, can_search ? "Search" : NULL, UiKeyRight, "Legend");
 }
 
 /* ---------------- channel map ---------------- */
@@ -521,7 +534,7 @@ void view_channels(Canvas* c, const UiCtx* x) {
     bool b5 = x->ui->chan_5g;
     ChannelCount cc[32];
     uint16_t n = ap_table_channel_map(&x->s->table, b5, cc, 32);
-    ui_status_bar(c, b5 ? "Kanaele 5 GHz" : "Kanaele 2.4 GHz", "APs je Kanal");
+    ui_status_bar(c, b5 ? "Channels 5 GHz" : "Channels 2.4 GHz", "APs/ch");
     canvas_set_font(c, FontSecondary);
     const int base = 52, hmax = 30;
     uint8_t maxc = 1;
@@ -546,7 +559,7 @@ void view_channels(Canvas* c, const UiCtx* x) {
             canvas_draw_str_aligned(c, bx + 4, UI_HINT_BL, AlignCenter, AlignBottom, lbl);
         }
     } else if(n == 0) {
-        ui_message(c, "Keine 5-GHz-Netze", "im letzten Scan.", NULL);
+        ui_message(c, "No 5 GHz networks", "in the last scan.", NULL);
     } else {
         uint16_t shown = n > 12 ? 12 : n;
         int w = 124 / shown;
@@ -559,7 +572,7 @@ void view_channels(Canvas* c, const UiCtx* x) {
             snprintf(lbl, sizeof(lbl), "%u", cc[i].channel);
             canvas_draw_str_aligned(c, bx + (w - 2) / 2, UI_HINT_BL, AlignCenter, AlignBottom, lbl);
         }
-        if(n > shown) canvas_draw_str_aligned(c, UI_W - 2, 19, AlignRight, AlignBottom, "+mehr");
+        if(n > shown) canvas_draw_str_aligned(c, UI_W - 2, 19, AlignRight, AlignBottom, "+more");
     }
     canvas_draw_line(c, 0, base + 1, UI_W - 1, base + 1);
 }
@@ -567,5 +580,5 @@ void view_channels(Canvas* c, const UiCtx* x) {
 void view_dialog(Canvas* c, const UiCtx* x) {
     const UiState* ui = x->ui;
     if(!ui->dlg_title) return;
-    ui_dialog(c, ui->dlg_title, ui->dlg_l1, ui->dlg_l2, ui->dlg_l3, "Schliessen");
+    ui_dialog(c, ui->dlg_title, ui->dlg_l1, ui->dlg_l2, ui->dlg_l3, "Close");
 }

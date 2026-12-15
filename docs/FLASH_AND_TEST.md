@@ -1,155 +1,164 @@
-# Flashen und Testen – Schritt für Schritt
+# Flashing and testing – step by step
 
-> **Update von 0.1.0 auf 0.2.0:** Board vom Flipper trennen, auf der Web-Flasher-Seite verbinden und
-> „Firmware flashen“ (zeigt 0.2.0). Danach auf der Seite „Kennung abfragen“: `fw=0.2.0`, `feat=…sta_scan`.
-> Neue FAP `wifi_rssi_finder-0.2.0-api88.2.fap` herunterladen und die alte Datei auf dem Flipper ersetzen.
-> Zurück zu 0.1.0: Abschnitt 6.
+> **Update to app 0.3.0 (beep, station search, English):** only the Flipper app changes. Download
+> `wifi_rssi_finder-0.3.0-api88.2.fap` from the web flasher page and replace the old file on the Flipper
+> (`SD/apps/GPIO/wifi_rssi_finder.fap`). **The board keeps firmware 0.2.0, no reflash.**
+>
+> **Update from firmware 0.1.0 to 0.2.0** (needed for the station list): unplug the board from the Flipper,
+> connect it on the web flasher page and “Flash firmware” (shows 0.2.0). Then “Identify board” on the page:
+> `fw=0.2.0`, `feat=…sta_scan`. Back to 0.1.0: section 6.
 
-Reihenfolge einhalten. Jeder Schritt sagt, was du erwarten solltest und was zu tun ist, wenn es anders aussieht.
-Alle Befehle im Projektordner in PowerShell ausführen.
+Keep the order. Every step says what you should expect and what to do if it looks different.
+Run all commands in PowerShell in the project folder.
 
-**Was beim Flashen passiert:** Das Realtek-Werkzeug schreibt drei Dateien –
-Bootloader ab `0x08000000` und `0x08004000`, die App ab `0x08006000` (bis `0x080AB000`).
-„Erase All Flash“ ist im Skript fest abgeschaltet. Der UID-Sektor am Ende (`0x081FF000`) liegt
-außerhalb dieser Bereiche.
+**What happens when flashing:** the Realtek tool writes three files –
+boot loaders from `0x08000000` and `0x08004000`, the app from `0x08006000` (up to `0x080AB000`).
+“Erase All Flash” is switched off for good in the script. The UID sector at the end (`0x081FF000`) stays
+outside these regions.
 
-**Restrisiko (nicht beweisbar ohne Hardware):** Der Quellcode genau dieser Werkzeugversion (1.1.3) ist nicht
-veröffentlicht. Belegt sind: Der Probelauf zeigt die Option `Disable`, und die Vorgängerquelle löscht nur die Bereiche
-der geschriebenen Dateien. Wer ein zweites, einfaches BW16-Board hat, testet zuerst dort (`-Target TestBoard`).
+**Residual risk (cannot be proven without hardware):** the source code of exactly this tool version (1.1.3) is not
+published. Documented: the dry run shows the option `Disable`, and the predecessor source erases only the regions
+of the written files. If you have a second, plain BW16 board, test there first (`-Target TestBoard`).
 
-**Zwei Wege zum Flashen:**
-- **Im Browser:** https://wasabicover258.github.io/Flipper-RSSI/ (Chrome/Edge). Verbinden, Häkchen setzen, „Firmware flashen“, danach
-  direkt auf der Seite testen. Gleiche Sicherungen wie das Skript, zusätzlich Prüfsumme des UID-Sektors vorher/nachher.
-- **Per Skript:** `tools/flash_firmware.ps1` (Schritt 2 unten), Test mit `tools/wrf_serial_test.py`.
+**Two ways to flash:**
+- **In the browser:** https://wasabicover258.github.io/Flipper-RSSI/ (Chrome/Edge). Connect, tick the boxes, “Flash firmware”, then
+  test right on the page. Same safeguards as the script, plus the checksum of the UID sector before/after.
+- **By script:** `tools/flash_firmware.ps1` (step 2 below), test with `tools/wrf_serial_test.py`.
 
-Die Schritte 0, 1, 4 und 5 gelten für beide Wege.
+Steps 0, 1, 4 and 5 apply to both ways.
 
 ---
 
-## 0. Vorbereitung (einmalig, 5 Minuten)
+## 0. Preparation (once, 5 minutes)
 
 ```powershell
 python -m pip install pyserial
 ```
 
-- Original-App-Backup: `SD/apps/GPIO/5ghost_wifi_lab*.fap` auf den PC kopieren (qFlipper → Datei-Manager).
-- Original-App starten → About: **Board-Firmware-Version notieren** (erwartet 2.9.0).
-- Board **vom Flipper abziehen** und per USB-C an den PC. COM-Port herausfinden:
+- Back up the original app: copy `SD/apps/GPIO/5ghost_wifi_lab*.fap` to the PC (qFlipper → file manager).
+- Start the original app → About: **write down the board firmware version** (expected 2.9.0).
+- **Unplug the board from the Flipper** and connect it to the PC via USB-C. Find the COM port:
 
 ```powershell
 Get-PnpDevice -Class Ports -PresentOnly | Select-Object FriendlyName
 ```
-Erwartet: `USB-SERIAL CH340 (COMx)`. Fehlt er: CH340-Treiber installieren (Windows Update bietet ihn meist an).
+Expected: `USB-SERIAL CH340 (COMx)`. If it is missing: install the CH340 driver (Windows Update usually offers it).
 
-### 0b. Optional, aber sehr nützlich: Original-Firmware über USB ansehen
+### 0b. Optional but very useful: look at the original firmware over USB
 ```powershell
 python tools\wrf_serial_test.py --port COM5 --skip-track
 ```
-Sendet nur `HELLO`, `LISTAP`, `STOP`. Ergebnis notieren:
-- Antwortet `IDENT:brand=5GHOST…` → die Original-Firmware spricht (auch) auf der USB-UART.
-- Keine Antwort → die Original-Firmware spricht vermutlich nur auf der anderen UART (PB1/PB2), was die Annahme
-  „Flipper an `Serial1`“ stützt.
+Sends only `HELLO`, `LISTAP`, `STOP`. Write down the result:
+- Answers `IDENT:brand=5GHOST…` → the original firmware (also) talks on the USB UART.
+- No answer → the original firmware probably talks only on the other UART (PB1/PB2), which supports the
+  assumption “Flipper on `Serial1`”.
 
-## 1. Recovery-Nachweis (Pflicht vor `-Target 5Ghost`)
+## 1. Recovery proof (required before `-Target 5Ghost`)
 
-1. Board vom Flipper getrennt, USB-C am PC.
-2. In Chrome/Edge `https://flash.pingequa.com/devices/bw16-5ghost` öffnen und die **Original-Firmware 2.9.0** flashen.
-3. Board wieder an den Flipper → Original-App → About zeigt 2.9.0, ein Scan liefert Netze.
-4. In `docs/RECOVERY.md` die Zeile in der Tabelle ersetzen, genau in diesem Format (Datum TT.MM.JJJJ, Ergebnis „erfolgreich“):
+1. Board unplugged from the Flipper, USB-C to the PC.
+2. Open `https://flash.pingequa.com/devices/bw16-5ghost` in Chrome/Edge and flash the **original firmware 2.9.0**.
+3. Board back on the Flipper → original app → About shows 2.9.0, a scan finds networks.
+4. In `docs/RECOVERY.md` replace the row in the table, exactly in this format (date YYYY-MM-DD, result “success”):
    ```
-   | 15.12.2026 | Browser-Flasher, Chrome | 2.9.0 → 2.9.0 | erfolgreich |
+   | 2026-12-15 | browser flasher, Chrome | 2.9.0 → 2.9.0 | success |
    ```
-Damit ist bewiesen, dass du jederzeit zum Original zurückkommst. Ohne diese Zeile verweigert das Flash-Skript `-Target 5Ghost`.
+This proves that you can always get back to the original. Without this row the flash script refuses `-Target 5Ghost`.
 
-## 2. Eigene Firmware flashen
+## 2. Flashing the own firmware
 
-Board vom Flipper getrennt, USB-C am PC:
+Board unplugged from the Flipper, USB-C to the PC:
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\flash_firmware.ps1 -Port COM5 -Target 5Ghost
 ```
-Das Skript baut die Firmware, vergleicht alle drei Images mit `dist\firmware\SHA256SUMS.txt`, zeigt den exakten
-Werkzeugaufruf und fragt nach `FLASH`. Erst dann wird geschrieben.
+The script builds the firmware, compares all three images with `dist\firmware\SHA256SUMS.txt`, shows the exact
+tool call and asks for `FLASH`. Only then is anything written.
 
-| Problem | Lösung |
+| Problem | Solution |
 |---|---|
-| hängt bei „Please enter the upload mode“ / Fehler beim Verbinden | erneut mit `-ManualDownloadMode -SkipBuild`; wenn das Skript dazu auffordert: BURN halten, RST kurz drücken, BURN loslassen |
-| „Port nicht gefunden“ | COM-Nummer aus Schritt 0 prüfen; Kabel mit Datenleitungen verwenden |
-| Abbruch nach dem Start des Uploads | Board ist unverändert oder im Download-Modus: RST drücken; notfalls Schritt 1 (Browser-Flasher) |
+| hangs at “Please enter the upload mode” / error when connecting | again with `-ManualDownloadMode -SkipBuild`; when the script asks: hold BURN, tap RST, release BURN |
+| “Port not found” | check the COM number from step 0; use a cable with data lines |
+| aborted after the upload started | the board is unchanged or in download mode: press RST; if needed step 1 (browser flasher) |
 
-Nach „Fertig“: einmal **RST** drücken.
+After “Done”: press **RST** once.
 
-## 3. Firmware über USB testen (ohne Flipper)
+## 3. Testing the firmware over USB (without Flipper)
 
 ```powershell
 python tools\wrf_serial_test.py --port COM5
 ```
-Erwartet (Auszug):
+Expected (excerpt):
 ```
-[INFO] Startmeldung - WRF firmware 0.2.0 ready, radio=ok, ...
+[INFO] boot message - WRF firmware 0.2.0 ready, radio=ok, ...
 [OK  ] HELLO -> IDENT - IDENT:brand=WRF;fw=0.2.0;proto=2;feat=listap,rssi_track,sta_scan
-[OK  ] LISTAP Dauer - ~11 s
-[OK  ] Netze gefunden - n gesamt, x × 2,4 GHz, y × 5 GHz
-[INFO] Firmware-Diagnose - sweep finished, channels refused by driver: 0
-[OK  ] RSSI-Rate - ~2 Zeilen/s
-[OK  ] STAS-Statuszeilen - ~1/s
-[OK  ] Stationen beobachtet - n   (0 ist kein Fehler: leise Geräte)
-Ergebnis: … 0 FAIL
+[OK  ] LISTAP duration - ~11 s
+[OK  ] networks found - n total, x × 2.4 GHz, y × 5 GHz
+[INFO] firmware diagnosis - sweep finished, channels refused by driver: 0
+[OK  ] RSSI rate - ~2 lines/s
+[OK  ] STAS status lines - ~1/s
+[OK  ] stations observed - n   (0 is not an error: quiet devices)
+== Station RSSI search
+[OK  ] RSSI values - ...       (WARN “only gaps” = the station did not transmit, not an error)
+Result: … 0 FAIL
 ```
-Dann gezielt den eigenen Router verfolgen und dabei durch die Wohnung gehen:
+Then track your own router on purpose and walk through the flat:
 ```powershell
 python tools\wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --track-seconds 60
 ```
-Stationsübersicht für den eigenen Router (passiv, nur Header), z. B. 60 s:
+Station overview for your own router (passive, headers only), e.g. 60 s, then 30 s search for the busiest station:
 ```powershell
-python tools\wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --skip-track --sta-seconds 60
+python tools\wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --skip-track --sta-seconds 60 --sta-track-seconds 30
 ```
-Die Startmeldung erscheint nur, wenn das Skript beim RST schon läuft. Sonst steht dort nichts, das ist kein Fehler.
+The boot message appears only if the script is already running at RST. Otherwise nothing is shown there; that is not an error.
 
-Jeder Lauf schreibt ein Log nach `logs\serial_test_*.log` – bei Problemen dieses Log mitschicken.
+Every run writes a log to `logs\serial_test_*.log` – send this log along with any problem.
 
-| Beobachtung | Bedeutung / nächster Schritt |
+| Observation | Meaning / next step |
 |---|---|
-| `radio=FAIL` in der Startmeldung | WLAN-Treiber startet nicht – Log mitschicken |
-| keine Antwort auf HELLO | RST drücken; falls Board im Download-Modus hängt (nach Flashen), einmal ab- und anstecken |
-| 0 Netze, aber Router in der Nähe | Promiscuous-Empfang klappt nicht – Log mitschicken |
-| nur 2,4 GHz, `channels refused` > 0 | Treiber lehnt 5-GHz-Kanäle wegen des SDK-Standard-Ländercodes ab (Firmware ändert ihn bewusst nicht) |
-| RSSI-Rate ~2/s, aber viele `---` | Ziel-AP auf diesem Kanal schwach/nicht hörbar; Kanal prüfen |
-| Stationen nur mit `R`, ohne RSSI | Board hört nur den AP, nicht die Geräte (bekannte Grenze, `AUDIT_CLIENTS_UI.md` §2.5) – bitte melden |
-| 0 Stationen, aber `frames_bss` steigt | nur Beacons des AP gehört; Geräte leise oder auf ac/ax-Raten – Log mitschicken |
+| `radio=FAIL` in the boot message | the WiFi driver does not start – send the log |
+| no answer to HELLO | press RST; if the board hangs in download mode (after flashing), unplug and plug in once |
+| 0 networks, but a router nearby | promiscuous reception does not work – send the log |
+| only 2.4 GHz, `channels refused` > 0 | the driver refuses 5 GHz channels because of the SDK's default country code (the firmware does not change it on purpose) |
+| RSSI rate ~2/s, but many `---` | target AP weak/not audible on this channel; check the channel |
+| stations only with `R`, without RSSI | the board hears only the AP, not the devices (known limit, `AUDIT_CLIENTS_UI.md` §2.5) – please report |
+| 0 stations, but `frames_bss` rises | only the AP's beacons were heard; devices quiet or on ac/ax rates – send the log |
 
-## 4. Mit dem Flipper testen
+## 4. Testing with the Flipper
 
-1. `dist\wifi_rssi_finder-0.2.0-api88.2.fap` (oder Download auf der Web-Flasher-Seite) per qFlipper als
-   `SD/apps/GPIO/wifi_rssi_finder.fap` speichern
-   (Flipper-Firmware Official 1.5.x / API 88.x; bei anderer Firmware siehe `docs/BUILD.md`).
-2. USB-C vom Board abziehen, Board auf den Flipper stecken.
-3. Flipper → Apps → GPIO → **WiFi RSSI Finder** (die App fragt beim Start mit `HELLO` nach dem Board) → **Board-Info**.
-   - zeigt `Board: WRF`, `Firmware: 0.2.0`, `Protokoll: 2`, `Modus: schnell (RSSI_START)`, `Stationsscan: verfuegbar` → die Flipper-UART ist
-     richtig verbunden. **Bitte notieren, das klärt die offene Pin-Frage.**
-   - zeigt `Board: keine IDENT-Antwort` → die Flipper-Pins erreichen die Firmware nicht. In **Einstellungen → Debug**
-     einschalten, App neu starten, Board-Info erneut öffnen (zeigt die letzten Rohzeilen) und ein Foto schicken.
-   - Dann **WLAN-Scan starten** → Liste erscheint → eigenes Netz wählen → **OK** (Details) → **OK** = RSSI-Suche:
-     Werte sollten etwa zweimal pro Sekunde kommen. **Zurück** → Details → **Rechts** = Stationen: Nach einigen
-     Sekunden erscheinen eigene Geräte (z. B. Handy, das gerade surft). Mit **OK** Details einer Station.
-4. Danach `docs/HARDWARE_TESTPLAN.md` Abschnitt 4 abarbeiten, Ergebnisse in `CHANGELOG.md` → „Hardwaretests“.
+1. Save `dist\wifi_rssi_finder-0.3.0-api88.2.fap` (or the download on the web flasher page) with qFlipper as
+   `SD/apps/GPIO/wifi_rssi_finder.fap`
+   (Flipper firmware Official 1.5.x / API 88.x; for other firmwares see `docs/BUILD.md`).
+2. Unplug USB-C from the board, put the board on the Flipper.
+3. Flipper → Apps → GPIO → **WiFi RSSI Finder** (the app asks for the board with `HELLO` at start) → **Board info**.
+   - shows `Board: WRF`, `Firmware: 0.2.0`, `Protocol: 2`, `Mode: fast (RSSI_START)`, `Station scan: available` → the
+     Flipper UART is connected correctly.
+   - shows `Board: no IDENT answer` → the Flipper pins do not reach the firmware. Switch on **Settings → Debug**,
+     restart the app, open Board info again (shows the last raw lines) and send a photo.
+   - Then **Scan WiFi** → the list appears → choose your own network → **OK** (details) → **OK** = RSSI search:
+     values should arrive about twice per second and the **beep** gets higher and faster when you walk towards
+     the router. **Left/Right** switches the beep on or off.
+   - **Back** → details → **Right** = stations: after a few seconds your own devices appear (e.g. a phone that is
+     streaming). **OK** = station details, **OK** again = **RSSI search for this station**, with beep. **Back**
+     returns to the station overview.
+4. Then work through `docs/HARDWARE_TESTPLAN.md` sections 5 and 6, results in `CHANGELOG.md` → “Hardware tests”.
 
-## 5. Zurück zur Original-Firmware (Abschnitt 6: zurück zu WRF 0.1.0)
+## 5. Back to the original firmware (section 6: back to WRF 0.1.0)
 
-Wie Schritt 1: Board vom Flipper trennen, Browser-Flasher, Original 2.9.0. Die Original-App funktioniert danach
-wieder wie vorher. Die neue App stört die Original-App nicht und kann installiert bleiben.
+Like step 1: unplug the board from the Flipper, browser flasher, original 2.9.0. The original app works as
+before afterwards. The new app does not disturb the original app and can stay installed.
 
-## 6. Zurück zu WRF 0.1.0
+## 6. Back to WRF 0.1.0
 
-Firmware 0.1.0 und FAP 0.1.0 liegen unverändert im Git-Verlauf (Commit `81cf937`). Am saubersten in einem
-eigenen Arbeitsordner, damit Quellen, Images und Prüfsummen zusammenpassen:
+Firmware 0.1.0 and FAP 0.1.0 are unchanged in the git history (commit `81cf937`). Cleanest in a separate
+working folder, so that sources, images and checksums match:
 ```powershell
 git worktree add ..\Flipper-RSSI-0.1.0 81cf937
 ```
 ```powershell
 cd ..\Flipper-RSSI-0.1.0; powershell -ExecutionPolicy Bypass -File tools\flash_firmware.ps1 -Port COM5 -Target 5Ghost
 ```
-Das Skript dieser Version baut 0.1.0 neu und vergleicht gegen deren `SHA256SUMS.txt`. Die FAP 0.1.0 liegt dort
-unter `dist\wifi_rssi_finder-0.1.0-api88.2.fap`. Aufräumen danach: `git worktree remove ..\Flipper-RSSI-0.1.0`.
+The script of that version rebuilds 0.1.0 and compares against its `SHA256SUMS.txt` (its messages are in German).
+FAP 0.1.0 is there under `dist\wifi_rssi_finder-0.1.0-api88.2.fap`. Clean up afterwards:
+`git worktree remove ..\Flipper-RSSI-0.1.0`.
 
-FAP 0.2.0 funktioniert auch mit Firmware 0.1.0 – nur ohne Stationsübersicht. Meist reicht es also, nur die
-Firmware zurückzusetzen.
+FAP 0.3.0 also works with firmware 0.1.0 – only without the station list (and therefore without the station
+search). Usually it is enough to roll back only the firmware.

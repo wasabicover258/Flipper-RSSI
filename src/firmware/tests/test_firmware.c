@@ -708,6 +708,33 @@ static void test_integration_stations(void) {
     CHECK(g_s.mode == TrackModeFast && g_last_raw == -49);
     session_stop(&g_s, g_now);
     CHECK(g_fw.state == FwStateIdle);
+
+    /* RSSI search for a station: back to the overview, then search S1 on the AP's channel */
+    CHECK(session_sta_resume(&g_s, g_now) == StaStartOk);
+    run_ms(1200);
+    CHECK(g_fw.state == FwStateStations && g_s.sta.count == 2); /* table kept */
+    g_mock.next_rssi_missing = true; /* only injected frames give values */
+    CHECK(session_track_station(&g_s, S1, g_now));
+    run_ms(100);
+    CHECK(g_fw.state == FwStateTracking && !g_mock.sta_on && g_mock.tracking);
+    CHECK(memcmp(g_mock.track, S1, 6) == 0);
+    for(int k = 0; k < 6; k++) {
+        mock_build_hdr(h, 0x08, 0x01, B, S1, B); /* sent by S1: counts */
+        mock_radio_frame(h, sizeof(h), (int8_t)(-70 + 4 * k), g_now);
+        mock_build_hdr(h, 0x08, 0x02, S1, B, B); /* sent by the AP to S1: must not count */
+        mock_radio_frame(h, sizeof(h), -20, g_now);
+        run_ms(500);
+    }
+    CHECK(g_s.state == SessionTracking && g_s.target_is_station);
+    CHECK(g_s.filter.peak != RSSI_NONE && g_s.filter.peak <= -50 && g_s.filter.peak >= -70);
+    CHECK(g_last_raw == -50); /* last period: only S1's own frame (-70 + 20) */
+    /* station silent: values stay missing, the search keeps running (no LISTAP fallback) */
+    g_mock.frame_n = 0;
+    run_ms(4000);
+    CHECK(g_s.state == SessionTracking && g_s.mode == TrackModeFast && g_last_raw == RSSI_NONE);
+    session_stop(&g_s, g_now);
+    CHECK(g_fw.state == FwStateIdle && !g_mock.tracking);
+    g_mock.next_rssi_missing = false;
 }
 
 int main(void) {

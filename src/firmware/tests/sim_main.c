@@ -16,9 +16,15 @@
 /* SYNTHETIC stations for the station scan (locally administered MACs 02:53:49:4D:xx:xx, "SIM"). */
 static void sim_station_frames(uint32_t now) {
     static uint32_t next = 0;
-    if(!g_mock.sta_on || now < next) return;
+    if((!g_mock.sta_on && !g_mock.tracking) || now < next) return;
     next = now + 250;
     const uint8_t* B = g_mock.sta.bssid;
+    if(!g_mock.sta_on) { /* RSSI search: only s1 transmits, so an AP search is not affected */
+        uint8_t s1t[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01}, h1[24];
+        mock_build_hdr(h1, 0x08, 0x01, B, s1t, B);
+        mock_radio_frame(h1, sizeof(h1), (int8_t)(-52 - (int)((now / 1000) % 9)), now);
+        return;
+    }
     uint8_t s1[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01}; /* sends data to the AP: D, with RSSI */
     uint8_t s2[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x02}; /* only receives data from the AP: R, no RSSI */
     uint8_t s3[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x03}; /* probes only: P */

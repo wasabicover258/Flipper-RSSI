@@ -2,7 +2,8 @@
  * WiFi RSSI Finder – Flipper Zero app for the 5Ghost (BW16 / RTL8720DN) board.
  *
  * Passive AP overview (2.4 + 5 GHz), channel map, an RSSI based search aid for ONE user
- * selected BSSID and a passive station overview for one AP (own firmware only).
+ * selected AP or station (with a beep that gets faster and higher as the level rises) and a
+ * passive station overview for one AP (own firmware only).
  * RSSI shows a relative trend only, never a distance; a passive observation never proves
  * that a device is connected.
  *
@@ -19,10 +20,12 @@
 #include <gui/view_dispatcher.h>
 #include <gui/modules/text_box.h>
 #include <gui/modules/variable_item_list.h>
+#include <notification/notification.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "ap_table.h"
+#include "beep.h"
 #include "protocol.h"
 #include "rssi_filter.h"
 #include "session.h"
@@ -89,6 +92,10 @@ struct App {
     PendingSample pend[PENDING_MAX];
     uint8_t pend_n;
     uint32_t pend_dropped;
+
+    NotificationApp* notif;
+    FuriThread* beeper;
+    volatile bool beeper_stop;
 };
 
 static uint32_t now_ms(void) {
@@ -135,6 +142,50 @@ static void apply_settings(App* app) {
     s->cfg.allow_fast_mode = app->cfg.allow_fast;
     session_set_interval(s, (uint32_t)app->cfg.interval_s * 1000u);
     session_set_filter(s, app->cfg.filter_window, (RssiMode)app->cfg.filter_mode);
+    app->ui.sound = app->cfg.sound;
+}
+
+/* ---------------- beep ---------------- */
+
+/* Plays one beep per BeepTone period while the RSSI search screen is open and a usable value
+ * exists. Re-evaluated every 10 ms, so a rising level shortens the pause at once. Uses the
+ * notification service, which applies the Flipper's own volume setting. */
+static int32_t beeper_thread(void* ctx) {
+    App* app = ctx;
+    uint32_t last_start = 0;
+    bool have_last = false;
+    while(!app->beeper_stop) {
+        BeepTone t;
+        bool play = false;
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        const Session* s = app->session;
+        if(app->ui.sound && app->current == ViewTrack && s->state == SessionTracking &&
+           s->filter.smoothed != RSSI_NONE) {
+            uint32_t age = rssi_filter_age_ms(&s->filter, now_ms());
+            if(age != UINT32_MAX && beep_value_usable(age, s->target_is_station))
+                play = beep_tone_for_rssi(s->filter.smoothed, &t);
+        }
+        furi_mutex_release(app->mutex);
+        if(!play) {
+            have_last = false;
+            furi_delay_ms(50);
+            continue;
+        }
+        uint32_t now = now_ms();
+        if(have_last && now - last_start < t.period_ms) {
+            furi_delay_ms(10);
+            continue;
+        }
+        last_start = now;
+        have_last = true;
+        const NotificationMessage on = {
+            .type = NotificationMessageTypeSoundOn, .data.sound = {.frequency = (float)t.freq_hz, .volume = 1.0f}};
+        const NotificationMessage pause = {.type = NotificationMessageTypeDelay, .data.delay = {.length = t.on_ms}};
+        const NotificationMessage off = {.type = NotificationMessageTypeSoundOff};
+        const NotificationSequence seq = {&on, &pause, &off, NULL};
+        notification_message_block(app->notif, &seq);
+    }
+    return 0;
 }
 
 /* ---------------- drawing ---------------- */
@@ -239,24 +290,24 @@ static void build_info(App* app) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     Session* ss = app->session;
     furi_string_printf(s, "WiFi RSSI Finder %s\n", APP_VERSION);
-    if(app->ui.uart_unavailable) furi_string_cat_printf(s, "USART: NICHT verfuegbar\n");
+    if(app->ui.uart_unavailable) furi_string_cat_printf(s, "USART: NOT available\n");
     if(ss->have_ident) {
         furi_string_cat_printf(
             s,
-            "Board: %s\nFirmware: %s\nProtokoll: %d\nCaps: %s\nFeat: %s\n",
+            "Board: %s\nFirmware: %s\nProtocol: %d\nCaps: %s\nFeat: %s\n",
             ss->ident.brand,
             ss->ident.fw,
             ss->ident.proto,
             ss->ident.caps[0] ? ss->ident.caps : "-",
             ss->ident.feat[0] ? ss->ident.feat : "-");
     } else {
-        furi_string_cat_printf(s, "Board: keine IDENT-Antwort\n");
+        furi_string_cat_printf(s, "Board: no IDENT answer\n");
     }
     furi_string_cat_printf(
         s,
-        "Modus: %s\nZustand: %s\nSweeps: %lu\nAPs: %u (verworfen %u)\nDefekte Zeilen: %u\n"
-        "Unbekannte Zeilen: %u\nZu lange Zeilen: %lu\nRX-Ueberlauf: %lu\nLetzter FW-Fehler: %s\n",
-        session_fast_mode_available(ss) ? "schnell (RSSI_START)" : "kompatibel (LISTAP)",
+        "Mode: %s\nState: %s\nSweeps: %lu\nAPs: %u (dropped %u)\nMalformed lines: %u\n"
+        "Unknown lines: %u\nToo long lines: %lu\nRX overflow: %lu\nLast FW error: %s\n",
+        session_fast_mode_available(ss) ? "fast (RSSI_START)" : "compat (LISTAP)",
         session_state_name(ss->state),
         (unsigned long)ss->sweeps_done,
         ss->table.count,
@@ -267,27 +318,27 @@ static void build_info(App* app) {
         (unsigned long)uart_client_rx_overflows(app->uart),
         ss->last_fw_error[0] ? ss->last_fw_error : "-");
     if(session_sta_available(ss)) {
-        static const char* const run[] = {"aktiv", "wartet", "keine Antwort", "beendet", "abgelehnt"};
+        static const char* const run[] = {"active", "waiting", "no response", "ended", "rejected"};
         furi_string_cat_printf(
             s,
-            "Stationsscan: verfuegbar\nLetzter Lauf: %s, %u Stationen\nDefekte STA-Zeilen: %u\nTabelle voll: %lu (FW) %u (App)\n",
+            "Station scan: available\nLast run: %s, %u stations\nMalformed STA lines: %u\nTable full: %lu (FW) %u (app)\n",
             ss->sta_have_status || ss->sta_run != StaRunActive ? run[ss->sta_run] : "-",
             ss->sta.count,
             ss->sta_bad_lines,
             (unsigned long)ss->sta_status.full_drops,
             ss->sta.dropped);
     } else {
-        furi_string_cat_printf(s, "Stationsscan: nicht verfuegbar (WRF-FW >= 0.2.0 noetig)\n");
+        furi_string_cat_printf(s, "Station scan: not available (needs WRF FW >= 0.2.0)\n");
     }
-    if(app->pend_dropped) furi_string_cat_printf(s, "CSV verworfen: %lu\n", (unsigned long)app->pend_dropped);
+    if(app->pend_dropped) furi_string_cat_printf(s, "CSV dropped: %lu\n", (unsigned long)app->pend_dropped);
     if(app->cfg.debug) {
-        furi_string_cat_printf(s, "--- letzte UART-Zeilen ---\n");
+        furi_string_cat_printf(s, "--- last UART lines ---\n");
         for(uint8_t k = 0; k < app->dbg_count; k++) {
             uint8_t idx = (uint8_t)((app->dbg_head + DBG_LINES - app->dbg_count + k) % DBG_LINES);
             furi_string_cat_printf(s, "%s\n", app->dbg[idx]);
         }
     } else {
-        furi_string_cat_printf(s, "(Rohzeilen: Debug in Einstellungen)\n");
+        furi_string_cat_printf(s, "(raw lines: enable Debug in Settings)\n");
     }
     furi_mutex_release(app->mutex);
     text_box_reset(app->info);
@@ -299,7 +350,7 @@ static void build_info(App* app) {
 
 static const uint8_t WINDOW_VALUES[] = {1, 3, 5, 7, 9, 15};
 static const uint16_t INTERVAL_VALUES[] = {0, 2, 5, 10, 30};
-static const char* const ON_OFF[] = {"aus", "an"};
+static const char* const ON_OFF[] = {"off", "on"};
 
 static void set_window(VariableItem* it) {
     App* app = variable_item_get_context(it);
@@ -312,7 +363,7 @@ static void set_window(VariableItem* it) {
 static void set_mode(VariableItem* it) {
     App* app = variable_item_get_context(it);
     app->cfg.filter_mode = variable_item_get_current_value_index(it);
-    variable_item_set_current_value_text(it, app->cfg.filter_mode ? "Mittel" : "Median");
+    variable_item_set_current_value_text(it, app->cfg.filter_mode ? "Mean" : "Median");
 }
 static void set_interval(VariableItem* it) {
     App* app = variable_item_get_context(it);
@@ -332,6 +383,7 @@ BOOL_SETTER(set_rounds, scan_three_rounds)
 BOOL_SETTER(set_csv, csv_log)
 BOOL_SETTER(set_debug, debug)
 BOOL_SETTER(set_fast, allow_fast)
+BOOL_SETTER(set_sound, sound)
 
 static void build_settings(App* app) {
     VariableItemList* l = app->settings_list;
@@ -339,7 +391,7 @@ static void build_settings(App* app) {
     VariableItem* it;
     char b[8];
 
-    it = variable_item_list_add(l, "Glaettung Fenster", COUNT_OF(WINDOW_VALUES), set_window, app);
+    it = variable_item_list_add(l, "Smoothing window", COUNT_OF(WINDOW_VALUES), set_window, app);
     uint8_t wi = 2;
     for(uint8_t i = 0; i < COUNT_OF(WINDOW_VALUES); i++)
         if(WINDOW_VALUES[i] == app->cfg.filter_window) wi = i;
@@ -347,11 +399,11 @@ static void build_settings(App* app) {
     snprintf(b, sizeof(b), "%u", WINDOW_VALUES[wi]);
     variable_item_set_current_value_text(it, b);
 
-    it = variable_item_list_add(l, "Glaettung Art", 2, set_mode, app);
+    it = variable_item_list_add(l, "Smoothing type", 2, set_mode, app);
     variable_item_set_current_value_index(it, app->cfg.filter_mode ? 1 : 0);
-    variable_item_set_current_value_text(it, app->cfg.filter_mode ? "Mittel" : "Median");
+    variable_item_set_current_value_text(it, app->cfg.filter_mode ? "Mean" : "Median");
 
-    it = variable_item_list_add(l, "Pause zw. Sweeps", COUNT_OF(INTERVAL_VALUES), set_interval, app);
+    it = variable_item_list_add(l, "Pause between sweeps", COUNT_OF(INTERVAL_VALUES), set_interval, app);
     uint8_t ii = 0;
     for(uint8_t i = 0; i < COUNT_OF(INTERVAL_VALUES); i++)
         if(INTERVAL_VALUES[i] == app->cfg.interval_s) ii = i;
@@ -359,17 +411,21 @@ static void build_settings(App* app) {
     snprintf(b, sizeof(b), "%us", INTERVAL_VALUES[ii]);
     variable_item_set_current_value_text(it, b);
 
-    it = variable_item_list_add(l, "Scan 3 Runden", 2, set_rounds, app);
+    it = variable_item_list_add(l, "Scan 3 rounds", 2, set_rounds, app);
     variable_item_set_current_value_index(it, app->cfg.scan_three_rounds);
     variable_item_set_current_value_text(it, ON_OFF[app->cfg.scan_three_rounds]);
 
-    it = variable_item_list_add(l, "CSV-Log", 2, set_csv, app);
+    it = variable_item_list_add(l, "CSV log", 2, set_csv, app);
     variable_item_set_current_value_index(it, app->cfg.csv_log);
     variable_item_set_current_value_text(it, ON_OFF[app->cfg.csv_log]);
 
-    it = variable_item_list_add(l, "Schnellmodus", 2, set_fast, app);
+    it = variable_item_list_add(l, "Fast mode", 2, set_fast, app);
     variable_item_set_current_value_index(it, app->cfg.allow_fast);
     variable_item_set_current_value_text(it, ON_OFF[app->cfg.allow_fast]);
+
+    it = variable_item_list_add(l, "Search beep", 2, set_sound, app);
+    variable_item_set_current_value_index(it, app->cfg.sound);
+    variable_item_set_current_value_text(it, ON_OFF[app->cfg.sound]);
 
     it = variable_item_list_add(l, "Debug", 2, set_debug, app);
     variable_item_set_current_value_index(it, app->cfg.debug);
@@ -490,7 +546,7 @@ static bool input_detail(App* app, const InputEvent* e) {
     int i = ap_table_find(&s->table, ui->detail_bssid);
     if(i >= 0 && e->key == InputKeyOk) {
         if(s->state == SessionStopping) {
-            dialog(app, "Board beschaeftigt", "Ein Scan laeuft noch.", "Bitte kurz warten.", NULL);
+            dialog(app, "Board busy", "A scan is still running.", "Please wait a moment.", NULL);
         } else if(session_track(s, (uint16_t)i, now_ms())) {
             view_ssid(&s->table.e[i].ap, ui->target_ssid, sizeof(ui->target_ssid));
             to_track = true;
@@ -505,10 +561,10 @@ static bool input_detail(App* app, const InputEvent* e) {
             to_sta = true;
             break;
         case StaStartUnsupported:
-            dialog(app, "Nicht verfuegbar", "Stationsscan braucht die", "WRF-Firmware ab 0.2.0.", "Board-Info zeigt die Version.");
+            dialog(app, "Not available", "The station scan needs", "WRF firmware 0.2.0 or later.", "Board info shows the version.");
             break;
         case StaStartBusy:
-            dialog(app, "Board beschaeftigt", "Ein Scan laeuft noch.", "Bitte kurz warten.", NULL);
+            dialog(app, "Board busy", "A scan is still running.", "Please wait a moment.", NULL);
             break;
         default:
             break;
@@ -531,13 +587,23 @@ static bool input_detail(App* app, const InputEvent* e) {
 static bool input_track(App* app, const InputEvent* e) {
     if(e->type != InputTypeShort) return false;
     switch(e->key) {
-    case InputKeyBack:
+    case InputKeyBack: {
         furi_mutex_acquire(app->mutex, FuriWaitForever);
+        bool station = app->session->target_is_station;
         session_stop(app->session, now_ms());
         flush_pending(app);
+        /* back from a station search: continue the station overview of the same AP */
+        if(station) session_sta_resume(app->session, now_ms());
         furi_mutex_release(app->mutex);
         close_csv(app);
-        show(app, ViewDetail);
+        show(app, station ? ViewStaDetail : ViewDetail);
+        return true;
+    }
+    case InputKeyLeft:
+    case InputKeyRight:
+        app->ui.sound = !app->ui.sound;
+        app->cfg.sound = app->ui.sound;
+        wrf_settings_save(&app->cfg);
         return true;
     case InputKeyOk:
         furi_mutex_acquire(app->mutex, FuriWaitForever);
@@ -600,8 +666,28 @@ static bool input_sta_detail(App* app, const InputEvent* e) {
     if(e->key == InputKeyUp && ui->sta_detail_scroll > 0) ui->sta_detail_scroll--;
     else if(e->key == InputKeyDown && ui->sta_detail_scroll < STA_DETAIL_LINES - STA_DETAIL_VISIBLE)
         ui->sta_detail_scroll++;
-    else if(e->key == InputKeyOk && e->type == InputTypeShort)
-        dialog(app, "Legende Belege", VIEW_LEGEND_1, VIEW_LEGEND_2, VIEW_LEGEND_3);
+    else if(e->key == InputKeyRight && e->type == InputTypeShort)
+        dialog(app, "Evidence legend", VIEW_LEGEND_1, VIEW_LEGEND_2, VIEW_LEGEND_3);
+    else if(e->key == InputKeyOk && e->type == InputTypeShort) {
+        /* RSSI search for this station (stops the station overview while it runs) */
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        bool ok = session_track_station(app->session, ui->sta_detail_mac, now_ms());
+        if(!ok) {
+            if(!session_fast_mode_available(app->session))
+                dialog(app, "Not available", "The station search needs", "the WRF firmware.", NULL);
+            else
+                dialog(app, "Board busy", "A scan is still running.", "Please wait a moment.", NULL);
+        }
+        furi_mutex_release(app->mutex);
+        if(ok) {
+            if(app->cfg.csv_log && !app->csv) {
+                app->csv = wrf_csv_open(ui->sta_ssid, ui->sta_detail_mac);
+                ui->csv_active = app->csv != NULL;
+            }
+            ui->track_graph = false;
+            show(app, ViewTrack);
+        }
+    }
     return true;
 }
 
@@ -669,21 +755,24 @@ static bool input_cb(InputEvent* e, void* ctx) {
 
 static const char ABOUT_TEXT[] =
     "WiFi RSSI Finder " APP_VERSION "\n"
-    "Eigenstaendige App fuer das 5Ghost-Board (BW16). Nicht von PINGEQUA.\n\n"
-    "Funktion: passiver AP-Scan 2.4/5 GHz, Kanaluebersicht, Suchhilfe per RSSI "
-    "fuer EINE gewaehlte BSSID und passive Stationsuebersicht fuer einen AP.\n\n"
-    "RSSI ist KEINE Distanz: Antennenlage, Koerper, Waende, Reflexionen und "
-    "Sendeleistung veraendern den Wert. Nur Trend und Peak beobachten.\n\n"
-    "Stationen: nur Header-Metadaten (Adressen, Frame-Typ) auf dem Kanal des AP. "
-    "'wahrsch. zugeordnet' heisst: Datenverkehr mit dieser BSSID gesehen. "
-    "Ob ein Geraet gerade verbunden ist, kann passiv nicht sicher erkannt werden. "
-    "Leise oder schlafende Geraete fehlen, MACs koennen zufaellig sein. "
-    "Braucht WRF-Firmware ab 0.2.0.\n\n"
-    "Im Kompatibilitaetsmodus kommt ca. alle 11 s ein Messwert (ein LISTAP-Sweep).\n\n"
-    "Sendet nur HELLO, LISTAP, STOP, PING (und RSSI_START/STOP, STA_START/STOP bei "
-    "eigener Firmware). Keine Stoer-, Deauth- oder Capture-Funktionen, keine Nutzdaten.\n\n"
-    "Nur in eigenen oder ausdruecklich erlaubten Umgebungen verwenden.\n"
-    "Daten: /ext/apps_data/wifi_rssi_finder/";
+    "Independent app for the 5Ghost board (BW16). Not made by PINGEQUA.\n\n"
+    "Functions: passive AP scan 2.4/5 GHz, channel map, RSSI search for ONE chosen AP or "
+    "station, passive station overview for one AP.\n\n"
+    "RSSI search: OK resets the peak, Up/Down shows the history, Left/Right switches the "
+    "beep on or off. The beep gets higher and faster as the level rises. It follows the "
+    "Flipper's volume setting.\n\n"
+    "RSSI is NOT a distance: antenna position, body, walls, reflections and transmit power "
+    "change the value. Watch the trend and the peak only.\n\n"
+    "Stations: Networks > AP > OK (details) > Right (stations) > OK (details) > OK (search). "
+    "Only header metadata (addresses, frame type) on the AP's channel. 'likely associated' "
+    "means data traffic with this BSSID was seen. Whether a device is connected right now "
+    "cannot be told passively. Quiet or sleeping devices are missing, MACs may be random. "
+    "A station only gives values while it transmits. Needs WRF firmware 0.2.0 or later.\n\n"
+    "In compat mode (original firmware) one value arrives about every 11 s (one LISTAP sweep).\n\n"
+    "Sends only HELLO, LISTAP, STOP, PING (and RSSI_START/STOP, STA_START/STOP with the own "
+    "firmware). No jamming, deauth or capture functions, no payload data.\n\n"
+    "Use only on your own networks or with explicit permission.\n"
+    "Data: /ext/apps_data/wifi_rssi_finder/";
 
 static bool navigation_cb(void* ctx) {
     App* app = ctx;
@@ -776,6 +865,10 @@ static App* app_alloc(void) {
 
     view_dispatcher_attach_to_gui(app->vd, app->gui, ViewDispatcherTypeFullscreen);
 
+    app->notif = furi_record_open(RECORD_NOTIFICATION);
+    app->beeper = furi_thread_alloc_ex("WrfBeep", 1024, beeper_thread, app);
+    furi_thread_start(app->beeper);
+
     /* UART only while the app runs; closed in app_free on every exit path. */
     app->uart = uart_client_alloc(UART_CLIENT_BAUD, on_line, app);
     app->ui.uart_unavailable = (app->uart == NULL);
@@ -788,6 +881,11 @@ static App* app_alloc(void) {
 }
 
 static void app_free(App* app) {
+    app->beeper_stop = true;
+    furi_thread_join(app->beeper); /* finishes the current beep, at most ~60 ms */
+    furi_thread_free(app->beeper);
+    furi_record_close(RECORD_NOTIFICATION);
+
     /* stop the board first (STOP / RSSI_STOP / STA_STOP), then release the USART */
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     if(app->uart) session_shutdown(app->session);

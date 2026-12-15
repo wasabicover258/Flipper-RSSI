@@ -65,26 +65,26 @@ StaAssoc sta_assess(const StaInfo* e) {
 const char* sta_assoc_short(StaAssoc a) {
     switch(a) {
     case StaAssocLikely:
-        return "wahrsch. zugeordnet";
+        return "likely associated";
     case StaAssocJoin:
-        return "Anmeldung gesehen";
+        return "join seen";
     case StaAssocLeft:
-        return "Abmeldung gesehen";
+        return "leave seen";
     default:
-        return "nur beobachtet";
+        return "observed only";
     }
 }
 
 const char* sta_assoc_long(StaAssoc a) {
     switch(a) {
     case StaAssocLikely:
-        return "Wahrscheinlich diesem AP zugeordnet: Datenverkehr mit dieser BSSID beobachtet.";
+        return "Likely associated with this AP: data traffic with this BSSID observed.";
     case StaAssocJoin:
-        return "Anmeldung (Auth/Assoc) an dieser BSSID beobachtet, noch kein Datenverkehr.";
+        return "Join (auth/assoc) with this BSSID observed, no data traffic yet.";
     case StaAssocLeft:
-        return "Zuletzt Abmeldung (Deauth/Disassoc) zwischen Geraet und AP beobachtet.";
+        return "Last seen: leave (deauth/disassoc) between device and AP.";
     default:
-        return "Nur Suchanfragen (Probe) gesehen: Zuordnung unsicher.";
+        return "Only probe traffic seen: association uncertain.";
     }
 }
 

@@ -91,16 +91,16 @@ export function buildVerify(offset, size) {
 }
 
 export function validateImages(images) {
-  if (images.length !== REGIONS.length) throw new FlashError("Genau drei Images erwartet");
+  if (images.length !== REGIONS.length) throw new FlashError("Exactly three images expected");
   REGIONS.forEach((r, i) => {
     const img = images[i];
-    if (!img || !img.data || img.data.length === 0) throw new FlashError(r.name + " fehlt oder ist leer");
-    if (img.data.length > r.max) throw new FlashError(r.name + " ist zu gross");
+    if (!img || !img.data || img.data.length === 0) throw new FlashError(r.name + " is missing or empty");
+    if (img.data.length > r.max) throw new FlashError(r.name + " is too large");
     const off = r.addr - 0x08000000;
     const eraseEnd = off + Math.ceil(img.data.length / 4096) * 4096;
-    if (eraseEnd > PROTECTED_FROM) throw new FlashError(r.name + " wuerde den geschuetzten Endbereich erreichen");
+    if (eraseEnd > PROTECTED_FROM) throw new FlashError(r.name + " would reach the protected end area");
     if (i + 1 < REGIONS.length && eraseEnd > REGIONS[i + 1].addr - 0x08000000)
-      throw new FlashError(r.name + " ueberlappt den naechsten Bereich");
+      throw new FlashError(r.name + " overlaps the next region");
   });
 }
 
@@ -137,10 +137,10 @@ export class AmebaDFlasher {
     const end = Date.now() + SYNC_TIMEOUT_MS;
     while (left > 0) {
       const b = await this.t.readByte(Math.max(1, end - Date.now()));
-      if (b === null) throw new FlashError("Keine Antwort vom Board (" + what + ")");
+      if (b === null) throw new FlashError("No answer from the board (" + what + ")");
       if (b !== SYNC) {
         if (left === n && n > 1) continue;
-        throw new FlashError("Unerwartetes Byte 0x" + b.toString(16) + " (" + what + ")");
+        throw new FlashError("Unexpected byte 0x" + b.toString(16) + " (" + what + ")");
       }
       left--;
     }
@@ -153,10 +153,10 @@ export class AmebaDFlasher {
     const end = Date.now() + RESP_TIMEOUT_MS;
     for (;;) {
       const b = await this.t.readByte(Math.max(1, end - Date.now()));
-      if (b === null) throw new FlashError("Keine Bestaetigung (" + what + ")");
+      if (b === null) throw new FlashError("No acknowledgement (" + what + ")");
       if (b === ACK) return;
       if (b === SYNC) continue;
-      throw new FlashError("Fehlerantwort 0x" + b.toString(16) + " (" + what + ")");
+      throw new FlashError("Error answer 0x" + b.toString(16) + " (" + what + ")");
     }
   }
 
@@ -165,7 +165,7 @@ export class AmebaDFlasher {
     for (let i = 0; i < 300; i++) {
       const b = await this.t.readByte(IDLE_READ_MS);
       if (b === null || b === SYNC) break;
-      if (i === 299) throw new FlashError("Board sendet nur Datenmuell - ist es im Download-Modus?");
+      if (i === 299) throw new FlashError("Board only sends garbage - is it in download mode?");
     }
     this.t.clear();
   }
@@ -187,7 +187,7 @@ export class AmebaDFlasher {
       await this.t.write(pkt);
       const b = await this.t.readByte(RESP_TIMEOUT_MS);
       if (b !== ACK)
-        throw new FlashError(label + ": Block " + (i + 1) + "/" + n + " nicht bestaetigt (" + (b === null ? "Timeout" : "0x" + b.toString(16)) + ")");
+        throw new FlashError(label + ": Block " + (i + 1) + "/" + n + " not acknowledged (" + (b === null ? "Timeout" : "0x" + b.toString(16)) + ")");
       if (span) this.progress(base + (span * (i + 1)) / n, label);
     }
   }
@@ -200,9 +200,9 @@ export class AmebaDFlasher {
     const end = Date.now() + RESP_TIMEOUT_MS;
     while (got.length < 5) {
       const b = await this.t.readByte(Math.max(1, end - Date.now()));
-      if (b === null) throw new FlashError("Keine Pruefsumme erhalten (" + what + ")");
+      if (b === null) throw new FlashError("No checksum received (" + what + ")");
       if (got.length === 0 && b === SYNC) continue;
-      if (got.length === 0 && b !== 0x27) throw new FlashError("Unerwartete Antwort 0x" + b.toString(16) + " (" + what + ")");
+      if (got.length === 0 && b !== 0x27) throw new FlashError("Unexpected answer 0x" + b.toString(16) + " (" + what + ")");
       got.push(b);
     }
     return (got[1] | (got[2] << 8) | (got[3] << 16) | (got[4] << 24)) >>> 0;
@@ -218,41 +218,41 @@ export class AmebaDFlasher {
   // images: [{data: Uint8Array}] in REGIONS order; flashloader: Uint8Array
   async flash(images, flashloader, { autoMode = true, checkTail = true } = {}) {
     validateImages(images);
-    if (!flashloader || flashloader.length === 0 || flashloader.length > 8192) throw new FlashError("Flashloader fehlt/ungueltig");
+    if (!flashloader || flashloader.length === 0 || flashloader.length > 8192) throw new FlashError("Flash loader missing/invalid");
     const total = images.reduce((s, i) => s + i.data.length, 0);
     const result = { erased: false, tailBefore: null, tailAfter: null, verified: false };
 
     if (autoMode) {
-      this.log("Download-Modus per DTR/RTS ...");
+      this.log("Download mode via DTR/RTS ...");
       await this.enterDownloadMode();
     }
-    this.progress(0, "Verbinde");
-    this.log("Warte auf das Board im Download-Modus ...");
+    this.progress(0, "Connecting");
+    this.log("Waiting for the board in download mode ...");
     await this.flush();
-    await this.waitSync(2, "Download-Modus");
-    this.log("Board im Download-Modus erkannt.");
-    await this.ready115200("Initialisierung");
+    await this.waitSync(2, "download mode");
+    this.log("Board in download mode detected.");
+    await this.ready115200("initialisation");
 
-    this.log("Lade Flashloader in den RAM (0x" + FLASHLOADER_ADDR.toString(16) + ") ...");
+    this.log("Loading the flash loader into RAM (0x" + FLASHLOADER_ADDR.toString(16) + ") ...");
     const seq = { v: 1 };
-    await this.writeBlock(seq, FLASHLOADER_ADDR, flashloader, "Flashloader", 0, 0);
-    await this.sendCmd(Uint8Array.of(0x04), "Flashloader starten");
-    await this.waitSync(2, "Flashloader");
-    await this.sendCmd(Uint8Array.of(0x26, 0x01, 0x01, 0x00), "Flash-Vorbereitung");
-    this.log("Flashloader laeuft.");
+    await this.writeBlock(seq, FLASHLOADER_ADDR, flashloader, "flash loader", 0, 0);
+    await this.sendCmd(Uint8Array.of(0x04), "start flash loader");
+    await this.waitSync(2, "flash loader");
+    await this.sendCmd(Uint8Array.of(0x26, 0x01, 0x01, 0x00), "flash preparation");
+    this.log("Flash loader running.");
 
     if (checkTail) {
       result.tailBefore = await this.tailSums("UID-Sektor vorher");
-      this.log("Pruefsumme letzter Sektor (2 MB / 4 MB) vorher: " + result.tailBefore.map(hex).join(" / "));
+      this.log("Checksum of the last sector (2 MB / 4 MB) before: " + result.tailBefore.map(hex).join(" / "));
     }
 
     for (let i = 0; i < REGIONS.length; i++) {
       const r = REGIONS[i];
       const sectors = Math.ceil(images[i].data.length / 4096);
-      this.log("Loesche " + r.name + ": 0x" + (r.addr - 0x08000000).toString(16) + ", " + sectors + " x 4 KB");
+      this.log("Erasing " + r.name + ": 0x" + (r.addr - 0x08000000).toString(16) + ", " + sectors + " x 4 KB");
       result.erased = true;
       this.erased = true; // visible to the caller even if a later step throws
-      await this.sendCmd(buildErase(r.addr, images[i].data.length), "Loeschen " + r.name);
+      await this.sendCmd(buildErase(r.addr, images[i].data.length), "erase " + r.name);
     }
     await this.waitSync(1, "nach dem Loeschen");
     await this.ready115200("vor dem Schreiben");
@@ -262,32 +262,32 @@ export class AmebaDFlasher {
     for (let i = 0; i < REGIONS.length; i++) {
       const r = REGIONS[i];
       const len = images[i].data.length;
-      this.log("Schreibe " + r.name + " (" + len + " Byte) ...");
+      this.log("Writing " + r.name + " (" + len + " bytes) ...");
       await this.writeBlock(seq, r.addr, images[i].data, r.name, (0.95 * done) / total, (0.95 * len) / total);
       done += len;
     }
-    await this.sendCmd(Uint8Array.of(0x04), "Schreiben abschliessen");
+    await this.sendCmd(Uint8Array.of(0x04), "finish writing");
     await this.flush();
-    await this.waitSync(1, "Pruefung");
+    await this.waitSync(1, "verify");
 
     for (let i = 0; i < REGIONS.length; i++) {
       const r = REGIONS[i];
       const want = checksum32(images[i].data);
-      const got = await this.querySum(r.addr - 0x08000000, images[i].data.length, "Pruefung " + r.name);
-      if (got !== want) throw new FlashError("Pruefsumme " + r.name + " falsch: " + hex(got) + " statt " + hex(want));
-      this.log("Pruefsumme " + r.name + " OK (" + hex(got) + ")");
+      const got = await this.querySum(r.addr - 0x08000000, images[i].data.length, "verify " + r.name);
+      if (got !== want) throw new FlashError("Checksum " + r.name + " wrong: " + hex(got) + " instead of " + hex(want));
+      this.log("Checksum " + r.name + " OK (" + hex(got) + ")");
     }
     result.verified = true;
 
     if (checkTail) {
       result.tailAfter = await this.tailSums("UID-Sektor nachher");
       const same = result.tailAfter.every((v, k) => v === result.tailBefore[k]);
-      this.log("Pruefsumme letzter Sektor nachher: " + result.tailAfter.map(hex).join(" / ") + (same ? "  -> unveraendert" : "  -> VERAENDERT"));
+      this.log("Checksum of the last sector after: " + result.tailAfter.map(hex).join(" / ") + (same ? "  -> unchanged" : "  -> CHANGED"));
       result.tailUnchanged = same;
     }
-    this.progress(1, "Fertig");
+    this.progress(1, "Done");
     if (autoMode) {
-      this.log("Neustart per RTS ...");
+      this.log("Restart via RTS ...");
       await this.resetToApp();
     }
     return result;

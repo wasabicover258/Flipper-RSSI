@@ -1,7 +1,7 @@
 # Runs the host tests and the web-flasher protocol test, then publishes site/ (with the
 # release files from dist/) to GitHub Pages.
 # One-time setup: repository Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
-name: Tests und Web-Flasher
+name: Tests and web flasher
 
 on:
   push:
@@ -25,14 +25,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Zig als C-Compiler (wie lokal)
+      - name: Zig as C compiler (same as locally)
         run: python -m pip install ziglang==0.17.1
-      - name: Host-Tests (FAP-Kern, Firmware-Kern, Integration)
+      - name: Host tests (FAP core, firmware core, integration)
         run: sh tools/run_tests.sh
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Web-Flasher gegen Protokoll-Simulator
+      - name: Web flasher against the protocol simulator
         run: node tools/test_webflasher.mjs
 
   deploy:
@@ -43,7 +43,7 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Release-Dateien in die Seite kopieren
+      - name: Copy release files into the site
         run: python3 tools/make_site.py
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

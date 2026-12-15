@@ -8,10 +8,10 @@ FLAGS="-std=c11 -Wall -Wextra -Werror -pedantic -Wshadow -g -fsanitize=undefined
 mkdir -p "$ROOT/build"
 cd "$ROOT/src"
 $CC $FLAGS -o "$ROOT/build/test_core" \
-    fap/tests/test_core.c fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c
+    fap/tests/test_core.c fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c fap/beep.c
 $CC $FLAGS -o "$ROOT/build/test_firmware" \
     firmware/tests/test_firmware.c firmware/tests/wifi_scan_mock.c firmware/uart_protocol.c firmware/app_main.c firmware/beacon_parse.c firmware/sta_track.c \
-    fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c
+    fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c fap/beep.c
 echo "== FAP core";      "$ROOT/build/test_core"
 echo "== Firmware core + integration"; "$ROOT/build/test_firmware"
 
@@ -23,7 +23,7 @@ if [ -f "$U8G2" ]; then
     python -X utf8 -I "$ROOT/tools/ui_preview/extract_fonts.py" "$U8G2" "$ROOT/build/ui_fonts.h" > /dev/null
     $CC $FLAGS -DUI_HOST_PREVIEW -I "$ROOT/build" -o "$ROOT/build/ui_preview" \
         fap/tests/ui_preview.c fap/tests/host_canvas.c fap/views.c fap/ui.c \
-        fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c
+        fap/protocol.c fap/ap_table.c fap/rssi_filter.c fap/session.c fap/sta_table.c fap/beep.c
     mkdir -p "$ROOT/build/ui_pbm"
     echo "== UI layout (mock data)"
     "$ROOT/build/ui_preview" "$ROOT/build/ui_pbm" > "$ROOT/build/ui_preview.out" || { cat "$ROOT/build/ui_preview.out"; exit 1; }
@@ -38,9 +38,9 @@ case "$(uname -s 2>/dev/null)" in
 MINGW*|MSYS*|CYGWIN*)
     $CC -std=c11 -Wall -Wextra -Werror -O1 -o "$ROOT/build/wrf_sim.exe" \
         firmware/tests/sim_main.c firmware/tests/wifi_scan_mock.c firmware/uart_protocol.c firmware/app_main.c \
-        firmware/sta_track.c
+        firmware/sta_track.c firmware/beacon_parse.c
     echo "== Serial test tool vs. simulator"
-    python -X utf8 -I "$ROOT/tools/wrf_serial_test.py" --sim "$ROOT/build/wrf_sim.exe" --track-seconds 4 --sta-seconds 6 \
+    python -X utf8 -I "$ROOT/tools/wrf_serial_test.py" --sim "$ROOT/build/wrf_sim.exe" --track-seconds 4 --sta-seconds 6 --sta-track-seconds 4 \
         --log "$ROOT/build/sim_test.log" > "$ROOT/build/sim_test.out" || { cat "$ROOT/build/sim_test.out"; exit 1; }
     tail -1 "$ROOT/build/sim_test.out"
     ;;

@@ -12,7 +12,7 @@
 #include "session.h"
 #include "ui.h"
 
-#define APP_VERSION "0.2.0"
+#define APP_VERSION "0.3.0"
 
 typedef enum {
     MenuScan = 0,
@@ -44,7 +44,7 @@ typedef struct {
     uint16_t sta_top;
     uint8_t sta_sel_mac[6];
     bool sta_sel_valid;
-    bool sta_only_likely; /* filter: only "wahrscheinlich zugeordnet" */
+    bool sta_only_likely; /* filter: only "likely associated" */
     uint16_t sta_detail_scroll;
     uint8_t sta_detail_mac[6];
     char sta_ssid[WRF_SSID_BUF + 4];
@@ -55,6 +55,7 @@ typedef struct {
     /* app wide facts, only real values */
     bool uart_unavailable;
     bool csv_active;
+    bool sound; /* beep during the RSSI search (setting, toggled with Left/Right) */
     /* one-shot dialog over the current view (NULL = none) */
     const char* dlg_title;
     const char* dlg_l1;
@@ -68,9 +69,11 @@ typedef struct {
     uint32_t now;
 } UiCtx;
 
-/* Board indicator for the status bar: "WRF 0.2.0", "5GHOST", "kein Board", "USART belegt". */
+/* Board indicator for the status bar: "WRF 0.2.0", "5GHOST 2.9.0", "probing", "no IDENT", "USART busy". */
 void view_board_label(const UiCtx* x, char* out, size_t size);
-/* "SSID" or "<versteckt>" */
+/* Short title for a station target: "STA 4D:00:01" (last three bytes; the full MAC is shown below). */
+void view_station_title(const uint8_t mac[6], char* out, size_t size);
+/* "SSID" or "<hidden>" */
 void view_ssid(const WrfAp* ap, char* out, size_t size);
 /* Age as "3s", "12s", "4min", "2h". */
 void view_age(uint32_t ms, char* out, size_t size);
@@ -92,9 +95,9 @@ void view_channels(Canvas* c, const UiCtx* x);
 void view_dialog(Canvas* c, const UiCtx* x);
 
 /* legend of the evidence letters (dialog in the station details) */
-#define VIEW_LEGEND_1 "D Daten an AP  R vom AP"
-#define VIEW_LEGEND_2 "A Anmeldung  U Auth."
-#define VIEW_LEGEND_3 "P nur Probe  L Abmeldung"
+#define VIEW_LEGEND_1 "D data to AP  R from AP"
+#define VIEW_LEGEND_2 "A assoc  U auth"
+#define VIEW_LEGEND_3 "P probe only  L leave"
 
 /* number of detail lines in the station detail view (for scrolling) */
 #define STA_DETAIL_LINES   10

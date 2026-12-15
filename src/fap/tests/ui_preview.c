@@ -28,7 +28,7 @@ static void shot(Canvas* c, const char* dir, const char* name, ViewFn fn, const 
     snprintf(path, sizeof(path), "%s/%s.pbm", dir, name);
     host_canvas_write_pbm(c, path);
     g_n++;
-    if(ui_fit_log[0]) printf("  %-28s gekuerzt: %s\n", name, ui_fit_log);
+    if(ui_fit_log[0]) printf("  %-28s truncated: %s\n", name, ui_fit_log);
     if(host_canvas_offscreen(c)) {
         g_fail++;
         printf("FAIL %s: %lu pixels outside the screen\n", name, (unsigned long)host_canvas_offscreen(c));
@@ -79,6 +79,7 @@ int main(int argc, char** argv) {
     session_default_config(&cfg);
     session_init(&s, &cfg, nop_send, NULL, NULL);
     memset(&ui, 0, sizeof(ui));
+    ui.sound = true;
     uint32_t now = 600000;
     UiCtx x = {&s, &ui, now};
 
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
     ui.scan_started = now - 4200;
     shot(c, dir, "02_scan", view_scan, &x);
     s.state = SessionError;
-    snprintf(s.error, sizeof(s.error), "Timeout: keine Antwort");
+    snprintf(s.error, sizeof(s.error), "Timeout: no answer");
     shot(c, dir, "02b_scan_error", view_scan, &x);
     ui.uart_unavailable = true;
     shot(c, dir, "02c_usart_busy", view_scan, &x);
@@ -108,11 +109,11 @@ int main(int argc, char** argv) {
     /* AP list */
     s.state = SessionApList;
     shot(c, dir, "03a_aps_empty", view_ap_list, &x);
-    add_ap(&s, "Demo-Heimnetz", 1, 6, -48, 0x00400004u, 1);
-    add_ap(&s, "Demo-Heimnetz-5G", 2, 149, -61, 0x00C00004u, 2);
-    add_ap(&s, "Demo Sehr Langer Netzwerkname 32B", 3, 36, -70, 0x00400004u, 0);
+    add_ap(&s, "Demo-Home", 1, 6, -48, 0x00400004u, 1);
+    add_ap(&s, "Demo-Home-5G", 2, 149, -61, 0x00C00004u, 2);
+    add_ap(&s, "Demo Very Long Network Name 32 B", 3, 36, -70, 0x00400004u, 0);
     add_ap(&s, "", 4, 11, -83, 0x00400004u, 0);
-    add_ap(&s, "Demo-Gast", 5, 1, -90, 0, 0);
+    add_ap(&s, "Demo-Guest", 5, 1, -90, 0, 0);
     ap_table_sort(&s.table, ApSortRssi);
     ui.list_sel = 1;
     shot(c, dir, "03_aps", view_ap_list, &x);
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
     s.mode = TrackModeFast;
     memcpy(s.target, s.table.e[1].ap.bssid, 6);
     s.target_channel = 149;
-    snprintf(ui.target_ssid, sizeof(ui.target_ssid), "Demo-Heimnetz-5G");
+    snprintf(ui.target_ssid, sizeof(ui.target_ssid), "Demo-Home-5G");
     rssi_filter_init(&s.filter, 5, RssiModeMedian, 3);
     int16_t series[] = {-70, -69, -68, -66, -66, -64, RSSI_NONE, -63, -61, -60, -58, -57, -57, -55, -54};
     for(unsigned i = 0; i < sizeof(series) / sizeof(series[0]); i++)
@@ -147,14 +148,14 @@ int main(int argc, char** argv) {
     shot(c, dir, "05c_track_stale", view_track, &x);
     x.now = now;
     s.state = SessionError;
-    snprintf(s.error, sizeof(s.error), "Board antwortet nicht");
+    snprintf(s.error, sizeof(s.error), "Board not responding");
     shot(c, dir, "05d_track_error", view_track, &x);
 
     /* stations */
     s.state = SessionStations;
     memcpy(s.sta_bssid, s.table.e[1].ap.bssid, 6);
     s.sta_channel = 149;
-    snprintf(ui.sta_ssid, sizeof(ui.sta_ssid), "Demo-Heimnetz-5G");
+    snprintf(ui.sta_ssid, sizeof(ui.sta_ssid), "Demo-Home-5G");
     s.sta_run = StaRunWaiting;
     shot(c, dir, "06a_stations_waiting", view_stations, &x);
     s.sta_run = StaRunActive;
@@ -191,12 +192,35 @@ int main(int argc, char** argv) {
     ui.sta_detail_scroll = 2;
     shot(c, dir, "07c_sta_detail_no_rssi", view_sta_detail, &x);
     ui.sta_detail_scroll = 0;
-    ui.dlg_title = "Legende Belege";
+    ui.dlg_title = "Evidence legend";
     ui.dlg_l1 = VIEW_LEGEND_1;
     ui.dlg_l2 = VIEW_LEGEND_2;
     ui.dlg_l3 = VIEW_LEGEND_3;
     shot(c, dir, "08_dialog_legend", view_sta_detail, &x);
     ui.dlg_title = NULL;
+
+    /* RSSI search for a station (started from the station details) */
+    s.sta_valid = true;
+    s.state = SessionTracking;
+    s.mode = TrackModeFast;
+    memcpy(s.target, s.sta.e[0].mac, 6);
+    s.target_is_station = true;
+    s.target_channel = 149;
+    rssi_filter_init(&s.filter, 5, RssiModeMedian, 3);
+    int16_t st_series[] = {-66, RSSI_NONE, RSSI_NONE, -64, -63, RSSI_NONE, -61, -60, RSSI_NONE, -58};
+    for(unsigned i = 0; i < sizeof(st_series) / sizeof(st_series[0]); i++)
+        rssi_filter_add(&s.filter, st_series[i], now - 5000 + i * 500);
+    shot(c, dir, "10_track_station", view_track, &x);
+    ui.sound = false;
+    shot(c, dir, "10b_track_station_muted", view_track, &x);
+    ui.sound = true;
+    x.now = now + 12000; /* station silent for 12 s */
+    shot(c, dir, "10c_track_station_silent", view_track, &x);
+    x.now = now;
+    ui.track_graph = true;
+    shot(c, dir, "10d_track_station_graph", view_track, &x);
+    ui.track_graph = false;
+    s.target_is_station = false;
 
     /* channels */
     s.state = SessionApList;

@@ -3,6 +3,7 @@
  *
  * IDLE -> PROBING -> SCANNING -> AP_LIST -> TRACKING -> (STOPPING) -> AP_LIST
  *                                   AP_LIST -> STATIONS -> AP_LIST
+ *                                   STATIONS -> TRACKING (one station) -> AP_LIST -> STATIONS (resume)
  *                                   any -> ERROR
  *
  * The session never sends a command while a sweep is still running on the board
@@ -101,6 +102,7 @@ typedef struct {
     uint8_t target[6];
     uint16_t target_channel;
     bool target_set;
+    bool target_is_station; /* target is a client MAC (own firmware, fast mode only) */
     RssiFilter filter;
     uint32_t fast_last_ms;
     uint32_t fast_ping_ms; /* keep-alive: own firmware ends streams after 60 s of silence */
@@ -108,6 +110,7 @@ typedef struct {
     /* station observation */
     StaTable sta;
     uint8_t sta_bssid[6];
+    bool sta_valid; /* sta_bssid/sta_channel name the last observed AP */
     uint16_t sta_channel;
     StaRunState sta_run;
     WrfStaStatus sta_status; /* last STAS: line */
@@ -149,6 +152,12 @@ bool session_sta_available(const Session* s);
 StaStartResult session_sta_start(Session* s, uint16_t idx, uint32_t now_ms);
 /* Stop the station observation (STA_STOP) and return to AP_LIST. Keeps the table for display. */
 void session_sta_stop(Session* s, uint32_t now_ms);
+/* Restart the observation of the last AP without clearing the station table. */
+StaStartResult session_sta_resume(Session* s, uint32_t now_ms);
+/* RSSI search for one station of the observed AP, on the AP's channel. The firmware tracks frames
+ * whose transmitter address is the station (RSSI_START <mac> <channel>). Needs the streaming mode
+ * of the own firmware; leaves the station observation. Returns false if not possible. */
+bool session_track_station(Session* s, const uint8_t mac[6], uint32_t now_ms);
 const char* session_state_name(SessionState st);
 
 #ifdef __cplusplus

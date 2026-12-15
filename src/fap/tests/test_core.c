@@ -10,6 +10,7 @@
 #include "../rssi_filter.h"
 #include "../session.h"
 #include "../sta_table.h"
+#include "../beep.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -646,6 +647,104 @@ static void test_session_stations(void) {
     CHECK(m.n >= 2 && strcmp(m.sent[m.n - 2], "STA_STOP\n") == 0);
 }
 
+static void test_beep(void) {
+    BeepTone a, b;
+    /* invalid values are silent, never mapped to a tone */
+    CHECK(!beep_tone_for_rssi(0, &a));
+    CHECK(!beep_tone_for_rssi(-121, &a));
+    CHECK(!beep_tone_for_rssi(RSSI_NONE, &a));
+    /* ends of the scale, clamped outside */
+    CHECK(beep_tone_for_rssi(-95, &a) && a.freq_hz == 440 && a.period_ms == 1200);
+    CHECK(beep_tone_for_rssi(-110, &b) && b.freq_hz == a.freq_hz && b.period_ms == a.period_ms);
+    CHECK(beep_tone_for_rssi(-35, &a) && a.freq_hz == 1960 && a.period_ms == 90);
+    CHECK(beep_tone_for_rssi(-20, &b) && b.freq_hz == 1960 && b.period_ms == 90);
+    /* closer (stronger) is always higher and never slower; every 2 dB is audible */
+    bool mono = true, audible = true;
+    for(int r = -95; r < -35; r++) {
+        CHECK(beep_tone_for_rssi((int16_t)r, &a) && beep_tone_for_rssi((int16_t)(r + 1), &b));
+        if(b.freq_hz < a.freq_hz || b.period_ms > a.period_ms) mono = false;
+        BeepTone c;
+        beep_tone_for_rssi((int16_t)(r + 2 > -35 ? -35 : r + 2), &c);
+        if(r + 2 <= -35 && c.freq_hz <= a.freq_hz) audible = false;
+        if(a.on_ms < 30 || a.on_ms > 60 || a.on_ms >= a.period_ms) mono = false;
+    }
+    CHECK(mono);
+    CHECK(audible);
+    /* value age: APs beacon constantly, stations send in bursts */
+    CHECK(beep_value_usable(2999, false) && !beep_value_usable(3001, false));
+    CHECK(beep_value_usable(7999, true) && !beep_value_usable(8001, true));
+}
+
+static void test_session_station_search(void) {
+    static Session s;
+    static Mock m;
+    memset(&m, 0, sizeof(m));
+    SessionConfig cfg;
+    session_default_config(&cfg);
+    session_init(&s, &cfg, mock_send, mock_sample, &m);
+    session_probe(&s, 0);
+    session_on_line(&s, "IDENT:brand=WRF;fw=0.2.0;proto=2;feat=listap,rssi_track,sta_scan", 10);
+    session_start_scan(&s, 20);
+    feed_scan(&s, 100, -60);
+    int idx = 0;
+    while(s.table.e[idx].ap.bssid[5] != 3) idx++;
+    const uint8_t sta[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01};
+    /* no station overview yet: nothing to search */
+    CHECK(!session_track_station(&s, sta, 150));
+    CHECK(session_sta_start(&s, (uint16_t)idx, 200) == StaStartOk);
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|1|80|30|0|1000", 1200);
+    session_on_line(&s, "STA2:02:53:49:4D:00:01|D|D|-58|100|20|1000|100", 1200);
+    CHECK(s.sta.count == 1);
+
+    /* start the search from the station overview: RSSI_START on the AP's channel */
+    CHECK(session_track_station(&s, sta, 1300));
+    CHECK(s.state == SessionTracking && s.mode == TrackModeFast && s.target_is_station);
+    CHECK_STR(last_sent(&m), "RSSI_START 02:53:49:4D:00:01 149\n");
+    CHECK(s.target_channel == 149);
+    CHECK(s.filter.smoothed == -58); /* fresh value from the overview is the first sample */
+    /* the firmware leaves the station mode: its end line and late station lines change nothing */
+    session_on_line(&s, "STAS:END", 1350);
+    session_on_line(&s, "STA2:02:53:49:4D:00:02|R|R|-|-|1|10|10", 1360);
+    CHECK(s.state == SessionTracking && s.sta.count == 1);
+    /* values of the station; values of other transmitters are ignored */
+    session_on_line(&s, "RSSI:02:53:49:4D:00:01|149|-50|500", 1800);
+    session_on_line(&s, "RSSI:AA:BB:CC:DD:EE:03|149|-30|500", 1810);
+    session_on_line(&s, "RSSI:02:53:49:4D:00:01|149|-|1000", 2300);
+    CHECK(s.filter.peak > -58 && s.filter.peak <= -50); /* peak of the smoothed value */
+    /* firmware ends the stream: a station cannot fall back to LISTAP, the stream is restarted */
+    int n = m.n;
+    session_on_line(&s, "RSSI:END", 2400);
+    CHECK(s.mode == TrackModeFast && m.n == n + 1);
+    CHECK_STR(last_sent(&m), "RSSI_START 02:53:49:4D:00:01 149\n");
+    session_tick(&s, 2400 + cfg.fast_keepalive_ms);
+    CHECK_STR(last_sent(&m), "PING\n");
+    /* stop and continue the overview of the same AP without losing the table */
+    session_stop(&s, 20000);
+    CHECK_STR(last_sent(&m), "RSSI_STOP\n");
+    CHECK(s.state == SessionApList);
+    CHECK(session_sta_resume(&s, 20010) == StaStartOk);
+    CHECK_STR(last_sent(&m), "STA_START AA:BB:CC:DD:EE:03 149\n");
+    CHECK(s.state == SessionStations && s.sta.count == 1);
+    /* rejected by the firmware: error, no sweep fallback */
+    CHECK(session_track_station(&s, sta, 21000));
+    n = m.n;
+    session_on_line(&s, "ERR:RSSI_START:radio", 21100);
+    CHECK(s.state == SessionError && m.n == n);
+    session_stop(&s, 21200);
+    CHECK(s.state == SessionApList);
+    /* an AP search afterwards is a normal AP search again (regression) */
+    CHECK(session_track(&s, (uint16_t)idx, 22000));
+    CHECK(!s.target_is_station);
+    CHECK_STR(last_sent(&m), "RSSI_START AA:BB:CC:DD:EE:03 149\n");
+    session_stop(&s, 22100);
+
+    /* firmware without streaming: no station search */
+    session_on_line(&s, "IDENT:brand=WRF;fw=0.2.0;proto=2;feat=listap,sta_scan", 23000);
+    CHECK(session_sta_resume(&s, 23010) == StaStartOk);
+    CHECK(!session_track_station(&s, sta, 23020));
+    CHECK(s.state == SessionStations);
+}
+
 int main(void) {
     test_mac();
     test_ident();
@@ -658,6 +757,8 @@ int main(void) {
     test_sta_lines();
     test_sta_table();
     test_session_stations();
+    test_beep();
+    test_session_station_search();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

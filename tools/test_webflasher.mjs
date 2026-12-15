@@ -88,27 +88,27 @@ async function run(faults, opts = {}) {
 // --- 2. tail query refused -> abort BEFORE any erase
 {
   const { dev, err } = await run({ refuseTailQuery: true });
-  check(err && /Pruefsumme|Antwort/.test(err.message), "refused tail query aborts");
+  check(err && /[Cc]hecksum|answer/.test(err.message), "refused tail query aborts");
   check(dev.erases.length === 0 && dev.writes.length === 0, "nothing erased or written after refused tail query");
 }
 
 // --- 3. corrupted write is caught by verification
 {
   const { err } = await run({ corruptWriteAt: 0x6000 + 1024 * 10 });
-  check(err && /Pruefsumme km0_km4_image2\.bin falsch/.test(err.message), "corrupted write detected");
+  check(err && /Checksum km0_km4_image2\.bin wrong/.test(err.message), "corrupted write detected");
 }
 
 // --- 4. NAK on a packet stops the run
 {
   const { dev, err } = await run({ nakPacket: 7 });
-  check(err && /nicht bestaetigt/.test(err.message), "rejected packet stops the run");
+  check(err && /not acknowledged/.test(err.message), "rejected packet stops the run");
   check(dev.writes.length === 6, "no packet sent after the rejected one was accepted");
 }
 
 // --- 5. manual download mode without the strap: no answer -> clear error, nothing touched
 {
   const { dev, err } = await run({}, { autoMode: false });
-  check(err && /Keine Antwort|Download-Modus/.test(err.message), "no download mode -> error");
+  check(err && /No answer|download mode/.test(err.message), "no download mode -> error");
   check(dev.erases.length === 0, "nothing erased without download mode");
 }
 
@@ -140,6 +140,37 @@ async function run(faults, opts = {}) {
   };
   check(sta2.length > 0 && sta2.every(ok), "STA2 lines follow the field rules (" + sta2.filter((l) => !ok(l)).join(" ; ") + ")");
   check(lines.filter((l) => l === "STAS:END").length === 1, "STA_STOP ends with exactly one STAS:END");
+}
+
+// --- 7. beep mapping in the page = the Flipper app's tables; station search in the simulator
+{
+  const { beepTone } = await import("../site/js/beep.js");
+  const c = readFileSync(join(root, "src", "fap", "beep.c"), "utf8");
+  const js = readFileSync(join(root, "site", "js", "beep.js"), "utf8");
+  const tables = (src) => [...src.matchAll(/\{\s*(\d+(?:,\s*\d+){12})\s*\}|\[\s*(\d+(?:,\s*\d+){12})\s*\]/g)].map((m) => (m[1] || m[2]).replace(/\s/g, ""));
+  check(JSON.stringify(tables(c)) === JSON.stringify(tables(js)) && tables(c).length === 2, "beep tables match src/fap/beep.c");
+  check(beepTone(0) === null && beepTone(-121) === null && beepTone(NaN) === null, "invalid RSSI gives no beep");
+  const lo = beepTone(-95), hi = beepTone(-35);
+  check(lo.freq === 440 && lo.period === 1200 && hi.freq === 1960 && hi.period === 90, "beep range 440 Hz/1.2 s .. 1960 Hz/90 ms");
+  let mono = true;
+  for (let r = -95; r < -35; r++) {
+    const a = beepTone(r), b = beepTone(r + 1);
+    if (b.freq < a.freq || b.period > a.period || a.on >= a.period) mono = false;
+  }
+  check(mono, "closer = higher and never slower");
+  const dev = new SimDevice({ idleSyncMs: 60 });
+  const t = new SimTransport(dev);
+  let text = "";
+  t.onData((b) => (text += String.fromCharCode(...b)));
+  const tx = (cmd) => dev.write(Uint8Array.from(cmd + "\n", (ch) => ch.charCodeAt(0)));
+  tx("RSSI_START 02:53:49:4D:00:01 44");
+  await new Promise((r) => setTimeout(r, 1800));
+  tx("RSSI_STOP");
+  await new Promise((r) => setTimeout(r, 50));
+  dev.stop();
+  const lines = text.split("\n");
+  const rs = lines.filter((l) => l.startsWith("RSSI:02:53:49:4D:00:01|44|"));
+  check(rs.length >= 2 && lines.includes("RSSI:END"), "simulator streams RSSI for a station MAC");
 }
 
 console.log(pass + " passed, " + fail + " failed");

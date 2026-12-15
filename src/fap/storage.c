@@ -23,6 +23,7 @@ void wrf_settings_defaults(WrfSettings* s) {
     s->csv_log = false;
     s->debug = false;
     s->allow_fast = true;
+    s->sound = true;
 }
 
 static bool parse_kv(const char* line, const char* key, long* out) {
@@ -63,6 +64,7 @@ bool wrf_settings_load(WrfSettings* s) {
             if(parse_kv(line, "csv", &v)) s->csv_log = v != 0;
             if(parse_kv(line, "debug", &v)) s->debug = v != 0;
             if(parse_kv(line, "fast", &v)) s->allow_fast = v != 0;
+            if(parse_kv(line, "sound", &v)) s->sound = v != 0;
             line = nl ? nl + 1 : NULL;
         }
         ok = true;
@@ -83,7 +85,7 @@ bool wrf_settings_save(const WrfSettings* s) {
         int n = snprintf(
             buf,
             sizeof(buf),
-            "ver=%d\nwindow=%u\nmode=%u\ninterval=%u\nrounds3=%d\ncsv=%d\ndebug=%d\nfast=%d\n",
+            "ver=%d\nwindow=%u\nmode=%u\ninterval=%u\nrounds3=%d\ncsv=%d\ndebug=%d\nfast=%d\nsound=%d\n",
             SETTINGS_VER,
             s->filter_window,
             s->filter_mode,
@@ -91,7 +93,8 @@ bool wrf_settings_save(const WrfSettings* s) {
             s->scan_three_rounds,
             s->csv_log,
             s->debug,
-            s->allow_fast);
+            s->allow_fast,
+            s->sound);
         ok = n > 0 && storage_file_write(f, buf, (size_t)n) == (size_t)n;
     }
     storage_file_close(f);
@@ -144,7 +147,7 @@ WrfCsv* wrf_csv_open(const char* ssid, const uint8_t bssid[6]) {
         hdr,
         sizeof(hdr),
         "# WiFi RSSI Finder; target %s; ssid %s; RSSI is not a distance\n"
-        "t_ms,bssid,channel,rssi_raw,rssi_smoothed,valid\n",
+        "t_ms,target,channel,rssi_raw,rssi_smoothed,valid\n",
         mac,
         safe);
     if(n > 0) storage_file_write(c->file, hdr, (size_t)n);

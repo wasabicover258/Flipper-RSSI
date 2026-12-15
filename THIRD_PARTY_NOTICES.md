@@ -1,35 +1,35 @@
-# Fremdbestandteile
+# Third-party components
 
-Der eigene Code dieses Repositorys steht unter der MIT-Lizenz (`LICENSE`).
-Die veröffentlichten Binärdateien enthalten zusätzlich folgende Fremdbestandteile.
+The own code of this repository is under the MIT license (`LICENSE`).
+The published binaries also contain the following third-party components.
 
-## Firmware (`dist/firmware/`, Web-Flasher `site/files/`)
+## Firmware (`dist/firmware/`, web flasher `site/files/`)
 
-| Bestandteil | Herkunft | Lizenz |
+| Component | Origin | License |
 |---|---|---|
-| Arduino-Kern, Board-Paket, vorkompilierte Bibliotheken (`lib_wlan.a` u. a.), `km0_boot_all.bin`, `km4_boot_all.bin` | Realtek, Paket `realtek:AmebaD@3.1.7` aus [Ameba-AIoT/ameba-arduino-d](https://github.com/Ameba-AIoT/ameba-arduino-d) | MIT (Lizenzdatei des Repositorys, © 2024 AmebaIoT) |
-| `imgtool_flashloader_amebad.bin` (RAM-Flashloader für das Download-Protokoll) | Realtek, Werkzeugpaket `ameba_d_tools` 1.1.3 aus demselben Repository | MIT (wie oben) |
-| AmebaD-SDK-Quellen (WLAN-API, `wifi_conf.h` u. a.) | Realtek, im Paket enthalten | Apache-2.0 (Dateiköpfe, © Realtek Semiconductor Corp.) |
-| FreeRTOS | im Paket enthalten | MIT |
-| lwIP | im Paket enthalten | BSD-3-Clause |
+| Arduino core, board package, precompiled libraries (`lib_wlan.a` and others), `km0_boot_all.bin`, `km4_boot_all.bin` | Realtek, package `realtek:AmebaD@3.1.7` from [Ameba-AIoT/ameba-arduino-d](https://github.com/Ameba-AIoT/ameba-arduino-d) | MIT (license file of the repository, © 2024 AmebaIoT) |
+| `imgtool_flashloader_amebad.bin` (RAM flash loader for the download protocol) | Realtek, tool package `ameba_d_tools` 1.1.3 from the same repository | MIT (as above) |
+| AmebaD SDK sources (WLAN API, `wifi_conf.h` and others) | Realtek, included in the package | Apache-2.0 (file headers, © Realtek Semiconductor Corp.) |
+| FreeRTOS | included in the package | MIT |
+| lwIP | included in the package | BSD-3-Clause |
 
-Die vorkompilierten Realtek-Bibliotheken haben im Paket keine eigene Lizenzdatei. Für sie gilt hier die
-MIT-Lizenzdatei des Repositorys, aus dem sie stammen. Das ist eine Einschätzung, keine Rechtsberatung.
+The precompiled Realtek libraries have no license file of their own in the package. Here the MIT license file of
+the repository they come from is applied to them. That is an assessment, not legal advice.
 
-## Web-Flasher (`site/js/amebad.js`)
+## Web flasher (`site/js/amebad.js`)
 
-Das UART-Download-Protokoll ist nach der veröffentlichten Quelle
-`Ameba_misc/Autoflash_patch/src/upload_image_tool.cpp` aus
-[Ameba-AIoT/ameba-arduino-d](https://github.com/Ameba-AIoT/ameba-arduino-d) (MIT) nachgebaut; Zeilenverweise stehen im Code.
+The UART download protocol is rebuilt after the published source
+`Ameba_misc/Autoflash_patch/src/upload_image_tool.cpp` from
+[Ameba-AIoT/ameba-arduino-d](https://github.com/Ameba-AIoT/ameba-arduino-d) (MIT); line references are in the code.
 
-## Nicht enthalten
+## Not included
 
-- Die Original-5Ghost-App und -Firmware von PINGEQUA (die Firmware ist nicht quelloffen). Für das Audit
-  (`docs/PHASE0_AUDIT.md`) wird das öffentliche Repository `pingequalab/5ghost-wifi-lab` lokal nach `legacy/5g`
-  geklont; es ist nicht Teil dieses Repositorys.
-- OUI-/Herstellerdaten (Lizenz ungeklärt).
+- The original 5Ghost app and firmware by PINGEQUA (the firmware is not open source). For the audit
+  (`docs/PHASE0_AUDIT.md`) the public repository `pingequalab/5ghost-wifi-lab` is cloned locally to `legacy/5g`;
+  it is not part of this repository.
+- OUI/vendor data (license unclear).
 
-## MIT-Lizenztext von ameba-arduino-d
+## MIT license text of ameba-arduino-d
 
 ```
 MIT License

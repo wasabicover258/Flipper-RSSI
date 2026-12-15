@@ -3,6 +3,7 @@
 import { AmebaDFlasher, REGIONS, FlashError } from "./amebad.js";
 import { WebSerialTransport } from "./transport.js";
 import { SimDevice, SimTransport } from "./sim.js";
+import { beepTone } from "./beep.js";
 
 const $ = (id) => document.getElementById(id);
 const SIM = new URLSearchParams(location.search).has("sim");
@@ -22,6 +23,7 @@ const st = {
   feat: [],
   sta: null,
   pingTimer: null,
+  beepTimer: null,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -67,7 +69,7 @@ async function connect() {
       st.simDev = new SimDevice({ idleSyncMs: 150 });
       st.t = new SimTransport(st.simDev);
       await st.t.open();
-      setStatus($("conn-status"), "Verbunden: Simulator", "ok");
+      setStatus($("conn-status"), "Connected: simulator", "ok");
     } else {
       const port = await navigator.serial.requestPort();
       const t = new WebSerialTransport(port);
@@ -75,17 +77,17 @@ async function connect() {
       st.port = port;
       st.t = t;
       const info = port.getInfo();
-      const chip = info.usbVendorId === CH340_VID ? " (CH340 – passt zum 5Ghost/BW16)" : "";
+      const chip = info.usbVendorId === CH340_VID ? " (CH340 – matches the 5Ghost/BW16)" : "";
       const id = info.usbVendorId !== undefined
         ? "USB " + info.usbVendorId.toString(16).padStart(4, "0") + ":" + (info.usbProductId || 0).toString(16).padStart(4, "0")
-        : "serieller Port";
-      setStatus($("conn-status"), "Verbunden: " + id + chip + ", 115200 Baud", "ok");
+        : "serial port";
+      setStatus($("conn-status"), "Connected: " + id + chip + ", 115200 baud", "ok");
     }
     st.t.onData(onBytes);
   } catch (e) {
-    if (e && e.name === "NotFoundError") setStatus($("conn-status"), "Kein Port gewählt");
-    else setStatus($("conn-status"), "Verbindung fehlgeschlagen: " + (e.message || e) +
-      " – ist der Port in einem anderen Programm geöffnet (Arduino, qFlipper, Terminal)?", "err");
+    if (e && e.name === "NotFoundError") setStatus($("conn-status"), "No port chosen");
+    else setStatus($("conn-status"), "Connection failed: " + (e.message || e) +
+      " – is the port open in another program (Arduino, qFlipper, terminal)?", "err");
     st.t = null;
   }
   updateButtons();
@@ -98,7 +100,7 @@ async function disconnect() {
   st.t = null;
   st.port = null;
   st.simDev = null;
-  setStatus($("conn-status"), "Nicht verbunden");
+  setStatus($("conn-status"), "Not connected");
   updateButtons();
 }
 
@@ -108,7 +110,7 @@ if ("serial" in navigator) {
       st.t = null;
       st.port = null;
       stopTracking(false);
-      setStatus($("conn-status"), "Gerät getrennt", "err");
+      setStatus($("conn-status"), "Device disconnected", "err");
       updateButtons();
     }
   });
@@ -120,10 +122,10 @@ async function loadImages() {
   const get = async (name) => {
     const e = fw[name];
     const r = await fetch("files/" + e.file, { cache: "no-store" });
-    if (!r.ok) throw new FlashError(e.file + " nicht ladbar (" + r.status + ")");
+    if (!r.ok) throw new FlashError(e.file + " could not be loaded (" + r.status + ")");
     const buf = await r.arrayBuffer();
     const h = await sha256hex(buf);
-    if (h !== e.sha256 || buf.byteLength !== e.size) throw new FlashError(e.file + ": Prüfsumme passt nicht");
+    if (h !== e.sha256 || buf.byteLength !== e.size) throw new FlashError(e.file + ": checksum does not match");
     return new Uint8Array(buf);
   };
   const loader = await get("imgtool_flashloader_amebad.bin");
@@ -139,43 +141,43 @@ async function doFlash() {
   const auto = document.querySelector('input[name="mode"]:checked').value === "auto";
   const target = document.querySelector('input[name="target"]:checked').value;
   const sure = confirm(
-    "Firmware " + st.manifest.firmware.version + " auf das " + (target === "5ghost" ? "5Ghost-Board" : "BW16-Board") +
-    " flashen?\n\nDie bisherige Firmware wird überschrieben. Zurück geht es über den offiziellen Flasher.");
+    "Flash firmware " + st.manifest.firmware.version + " to the " + (target === "5ghost" ? "5Ghost board" : "BW16 board") +
+    "?\n\nThe current firmware will be overwritten. The official flasher brings you back.");
   if (!sure) return;
 
   stopTracking(true);
   st.flashing = true;
   updateButtons();
   $("progress").hidden = false;
-  setStatus($("flash-status"), "Läuft – Board nicht abziehen …");
+  setStatus($("flash-status"), "Running – do not unplug the board …");
   const bar = $("progress-bar"), label = $("progress-label");
   const progress = (f, l) => {
     bar.style.width = (f * 100).toFixed(1) + "%";
     label.textContent = Math.round(f * 100) + " % · " + l;
   };
-  progress(0, "Dateien laden");
+  progress(0, "Loading files");
   let flasher = null;
   try {
     const { loader, images } = await loadImages();
-    appendLog(log, "Dateien geladen und SHA-256 geprüft.");
+    appendLog(log, "Files loaded and SHA-256 checked.");
     st.t.clear();
     flasher = new AmebaDFlasher(st.t, { log: (s) => appendLog(log, s), progress });
     const t0 = Date.now();
     const res = await flasher.flash(images, loader, { autoMode: auto, checkTail: true });
     const secs = ((Date.now() - t0) / 1000).toFixed(0);
     if (res.tailUnchanged === false) {
-      setStatus($("flash-status"), "Geschrieben und geprüft, ABER die Prüfsumme des letzten Sektors hat sich geändert. Bitte Protokoll sichern und melden.", "err");
+      setStatus($("flash-status"), "Written and verified, BUT the checksum of the last sector changed. Please save the log and report it.", "err");
     } else {
-      setStatus($("flash-status"), "Fertig in " + secs + " s. Alle Prüfsummen stimmen, letzter Sektor unverändert." +
-        (auto ? " Board startet neu – jetzt unter 3. testen." : " Jetzt RST am Board drücken, dann unter 3. testen."), "ok");
+      setStatus($("flash-status"), "Done in " + secs + " s. All checksums match, last sector unchanged." +
+        (auto ? " The board restarts – now test under 3." : " Now press RST on the board, then test under 3."), "ok");
     }
   } catch (e) {
     const msg = e instanceof FlashError ? e.message : (e.message || String(e));
-    appendLog(log, "FEHLER: " + msg);
+    appendLog(log, "ERROR: " + msg);
     const erased = flasher && flasher.erased;
-    setStatus($("flash-status"), "Abgebrochen: " + msg + (erased
-      ? " – Das Board hat jetzt keine vollständige Firmware. Einfach erneut flashen (ggf. Download-Modus von Hand) oder den offiziellen Flasher nutzen."
-      : " – Am Flash wurde nichts verändert." + (auto ? " Falls das automatische Umschalten nicht klappt: Download-Modus „von Hand“ wählen." : "")), "err");
+    setStatus($("flash-status"), "Aborted: " + msg + (erased
+      ? " – The board has no complete firmware now. Simply flash again (download mode by hand if needed) or use the official flasher."
+      : " – Nothing was changed on the flash." + (auto ? " If the automatic switching does not work: choose download mode “by hand”." : "")), "err");
     try { if (auto) await new AmebaDFlasher(st.t).resetToApp(); } catch (e2) { /* ignore */ }
   } finally {
     st.flashing = false;
@@ -249,7 +251,7 @@ function secLabel(sec) {
   if (sec & 0x400000) n.push("WPA2");
   if (sec & 0x200000) n.push("WPA");
   if (sec & 0x1) n.push("WEP");
-  return n.length ? n.join("/") : sec === 0 ? "offen" : "0x" + sec.toString(16);
+  return n.length ? n.join("/") : sec === 0 ? "open" : "0x" + sec.toString(16);
 }
 
 function onLine(line) {
@@ -259,8 +261,8 @@ function onLine(line) {
     const own = kv.brand === "WRF";
     st.feat = own && kv.feat ? kv.feat.split(",") : [];
     if (st.aps.length) renderAps();
-    setStatus($("ident"), "Board: " + (kv.brand || "?") + ", Firmware " + (kv.fw || "?") + ", Protokoll " + (kv.proto || "?") +
-      (own ? " – WRF-Firmware läuft" : " – fremde Firmware (z. B. Original); RSSI-Verfolgung nur mit WRF"), own ? "ok" : "");
+    setStatus($("ident"), "Board: " + (kv.brand || "?") + ", firmware " + (kv.fw || "?") + ", protocol " + (kv.proto || "?") +
+      (own ? " – WRF firmware running" : " – other firmware (e.g. original); RSSI tracking needs WRF"), own ? "ok" : "");
   } else if (line.startsWith("AP:") || line.startsWith("AP2:")) {
     const ap = parseAp(line);
     if (ap) st.aps.push(ap);
@@ -269,12 +271,12 @@ function onLine(line) {
     clearTimeout(st.scanTimer);
     if (line === "SCAN:OK") {
       renderAps();
-      setStatus($("ident"), st.aps.length + " Netze gefunden (" + st.aps.filter((a) => a.ch <= 14).length + " × 2,4 GHz, " +
+      setStatus($("ident"), st.aps.length + " networks found (" + st.aps.filter((a) => a.ch <= 14).length + " × 2.4 GHz, " +
         st.aps.filter((a) => a.ch > 14).length + " × 5 GHz)", "ok");
-    } else setStatus($("ident"), "Scan fehlgeschlagen: " + line, "err");
+    } else setStatus($("ident"), "Scan failed: " + line, "err");
     updateButtons();
   } else if (line === "STAS:END") {
-    if (st.sta) $("sta-status").textContent = "Beendet vom Board (Stopp oder 60 s ohne Befehl).";
+    if (st.sta) $("sta-status").textContent = "Ended by the board (stop or 60 s without a command).";
     stopStations(false);
   } else if (line.startsWith("STAS:")) {
     onStaStatus(line.slice(5).split("|"));
@@ -283,13 +285,13 @@ function onLine(line) {
   } else if (line.startsWith("RSSI:") && line !== "RSSI:END") {
     onRssi(line.slice(5).split("|"));
   } else if (line === "RSSI:END") {
-    if (st.track) setStatus($("ident"), "Verfolgung beendet");
+    if (st.track) setStatus($("ident"), "Tracking ended");
     stopTracking(false);
   } else if (line.startsWith("ERR:")) {
-    setStatus($("ident"), "Board meldet: " + line, "err");
+    setStatus($("ident"), "Board reports: " + line, "err");
     if (line.startsWith("ERR:RSSI_START")) stopTracking(false);
     if (line.startsWith("ERR:STA_START")) {
-      if (st.sta) $("sta-status").textContent = "Abgelehnt: " + line;
+      if (st.sta) $("sta-status").textContent = "Rejected: " + line;
       stopStations(false);
     }
   }
@@ -300,7 +302,7 @@ function renderAps() {
   tb.textContent = "";
   st.aps.sort((a, b) => b.rssi - a.rssi).forEach((ap) => {
     const tr = document.createElement("tr");
-    const cells = [ap.ssid || "‹versteckt›", ap.bssid, String(ap.ch), secLabel(ap.sec), String(ap.rssi)];
+    const cells = [ap.ssid || "‹hidden›", ap.bssid, String(ap.ch), secLabel(ap.sec), String(ap.rssi)];
     cells.forEach((c, i) => {
       const td = document.createElement("td");
       td.textContent = c; // SSIDs are untrusted: never innerHTML
@@ -310,12 +312,12 @@ function renderAps() {
     });
     const td = document.createElement("td");
     const b = document.createElement("button");
-    b.textContent = "Verfolgen";
+    b.textContent = "Track";
     b.addEventListener("click", () => startTracking(ap));
     td.appendChild(b);
     if (st.feat.includes("sta_scan")) {
       const b2 = document.createElement("button");
-      b2.textContent = "Stationen";
+      b2.textContent = "Stations";
       b2.addEventListener("click", () => startStations(ap));
       td.appendChild(b2);
     }
@@ -329,27 +331,69 @@ function renderAps() {
 function startTracking(ap) {
   stopStations(true);
   $("sta").hidden = true;
+  beginTrack({ name: ap.ssid || "‹hidden›", mac: ap.bssid, ch: ap.ch, station: false });
+}
+
+// RSSI search for one station: the firmware keeps the frames whose transmitter is this MAC,
+// on the AP's channel. A station only gives values while it transmits.
+function startStationTracking(ap, mac) {
+  stopStations(true);
+  beginTrack({ name: "station of " + (ap.ssid || "‹hidden›"), mac, ch: ap.ch, station: true });
+}
+
+function beginTrack(target) {
   stopTracking(true);
-  st.track = { ap, vals: [], prevAvg: null, count: 0, t0: Date.now() };
+  st.track = { target, vals: [], prevAvg: null, count: 0, t0: Date.now(), avg: null, validAt: 0 };
   $("track").hidden = false;
-  $("track-name").textContent = ap.ssid || "‹versteckt›";
-  $("track-bssid").textContent = ap.bssid;
-  $("track-ch").textContent = String(ap.ch);
+  $("track-name").textContent = target.name;
+  $("track-bssid").textContent = target.mac;
+  $("track-ch").textContent = String(target.ch);
   $("track-rssi").textContent = "–";
   $("track-trend").textContent = "";
-  $("track-rate").textContent = "warte auf Werte";
-  send("RSSI_START " + ap.bssid + " " + ap.ch);
+  $("track-rate").textContent = "waiting for values";
+  send("RSSI_START " + target.mac + " " + target.ch);
   st.pingTimer = setInterval(() => send("PING"), 10000); // keeps the stream alive (firmware ends it after 60 s silence)
+  beepStart();
+}
+
+let audio = null;
+function beepStart() {
+  if (!$("chk-beep").checked || !(window.AudioContext || window.webkitAudioContext)) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    audio.resume();
+  } catch (e) {
+    return;
+  }
+  clearTimeout(st.beepTimer);
+  const loop = () => {
+    const tr = st.track;
+    if (!tr) return;
+    const maxAge = tr.target.station ? 8000 : 3000;
+    const tone = $("chk-beep").checked && tr.avg !== null && Date.now() - tr.validAt <= maxAge ? beepTone(tr.avg) : null;
+    if (tone) {
+      const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+      o.type = "square";
+      o.frequency.value = tone.freq;
+      g.gain.setValueAtTime(0.08, t);
+      g.gain.setValueAtTime(0, t + tone.on / 1000);
+      o.connect(g).connect(audio.destination);
+      o.start(t);
+      o.stop(t + tone.on / 1000 + 0.01);
+    }
+    st.beepTimer = setTimeout(loop, tone ? tone.period : 100);
+  };
+  loop();
 }
 
 // ---- passive station overview (WRF firmware >= 0.2.0, feature "sta_scan")
 const STA_FRESH_MS = 10000;
 
 function staAssess(flags, last) {
-  if (last === "L") return "Abmeldung gesehen";
-  if (flags.includes("D") || flags.includes("R")) return "wahrsch. zugeordnet";
-  if (flags.includes("A") || flags.includes("U")) return "Anmeldung gesehen";
-  return "nur beobachtet";
+  if (last === "L") return "leave seen";
+  if (flags.includes("D") || flags.includes("R")) return "likely associated";
+  if (flags.includes("A") || flags.includes("U")) return "join seen";
+  return "observed only";
 }
 
 function startStations(ap) {
@@ -358,17 +402,17 @@ function startStations(ap) {
   stopStations(true);
   st.sta = { ap, rows: new Map(), status: null, t0: Date.now() };
   $("sta").hidden = false;
-  $("sta-name").textContent = ap.ssid || "‹versteckt›";
+  $("sta-name").textContent = ap.ssid || "‹hidden›";
   $("sta-bssid").textContent = ap.bssid;
   $("sta-ch").textContent = String(ap.ch);
-  $("sta-status").textContent = "startet …";
+  $("sta-status").textContent = "starting …";
   $("sta-table").querySelector("tbody").textContent = "";
   send("STA_START " + ap.bssid + " " + ap.ch);
   st.pingTimer = setInterval(() => send("PING"), 10000);
   st.staTimer = setTimeout(function check() {
     if (!st.sta) return;
     const silent = Date.now() - (st.sta.statusAt || st.sta.t0);
-    if (silent > 4000) $("sta-status").textContent = "Keine Antwort vom Board seit " + Math.round(silent / 1000) + " s.";
+    if (silent > 4000) $("sta-status").textContent = "No answer from the board for " + Math.round(silent / 1000) + " s.";
     st.staTimer = setTimeout(check, 1000);
   }, 1000);
 }
@@ -376,7 +420,7 @@ function startStations(ap) {
 function stopStations(sendStop) {
   if (st.sta && sendStop) {
     send("STA_STOP");
-    $("sta-status").textContent = "Gestoppt. " + $("sta-status").textContent;
+    $("sta-status").textContent = "Stopped. " + $("sta-status").textContent;
   }
   if (st.sta) {
     clearInterval(st.pingTimer);
@@ -391,8 +435,8 @@ function onStaStatus(p) {
   if (!s || p.length !== 7 || p[0].toUpperCase() !== s.ap.bssid) return;
   s.status = p;
   s.statusAt = Date.now();
-  const full = parseInt(p[5], 10) > 0 ? " · Tabelle voll, ältere Einträge verdrängt" : "";
-  $("sta-status").textContent = p[2] + " Stationen gesehen · " + p[4] + " Frames dieser BSSID · läuft seit " +
+  const full = parseInt(p[5], 10) > 0 ? " · table full, older entries replaced" : "";
+  $("sta-status").textContent = p[2] + " stations seen · " + p[4] + " frames of this BSSID · running for " +
     Math.round(parseInt(p[6], 10) / 1000) + " s" + full;
 }
 
@@ -415,11 +459,11 @@ function renderStations() {
   tb.textContent = "";
   for (const r of st.sta.rows.values()) {
     const tr = document.createElement("tr");
-    const random = (parseInt(r.mac.slice(0, 2), 16) & 2) !== 0 ? " (zufällig)" : "";
+    const random = (parseInt(r.mac.slice(0, 2), 16) & 2) !== 0 ? " (random)" : "";
     let rssi = "–";
-    if (r.rssi !== "-") rssi = parseInt(r.rssiAge, 10) <= STA_FRESH_MS ? r.rssi : "alt " + r.rssi;
-    const cells = [r.mac + random, staAssess(r.flags, r.last), r.flags + " (zuletzt " + r.last + ")", rssi,
-      "vor " + Math.round(parseInt(r.lastAgo, 10) / 1000) + " s", r.frames];
+    if (r.rssi !== "-") rssi = parseInt(r.rssiAge, 10) <= STA_FRESH_MS ? r.rssi : "old " + r.rssi;
+    const cells = [r.mac + random, staAssess(r.flags, r.last), r.flags + " (last " + r.last + ")", rssi,
+      Math.round(parseInt(r.lastAgo, 10) / 1000) + " s ago", r.frames];
     cells.forEach((c, i) => {
       const td = document.createElement("td");
       td.textContent = c; // values from the serial port: never innerHTML
@@ -427,11 +471,21 @@ function renderStations() {
       if (i >= 3) td.className = "r";
       tr.appendChild(td);
     });
+    const td = document.createElement("td");
+    if (st.feat.includes("rssi_track")) {
+      const b = document.createElement("button");
+      b.textContent = "Track";
+      const ap = st.sta.ap;
+      b.addEventListener("click", () => startStationTracking(ap, r.mac));
+      td.appendChild(b);
+    }
+    tr.appendChild(td);
     tb.appendChild(tr);
   }
 }
 
 function stopTracking(sendStop) {
+  clearTimeout(st.beepTimer);
   if (st.pingTimer) clearInterval(st.pingTimer);
   st.pingTimer = null;
   if (st.track && sendStop) send("RSSI_STOP");
@@ -440,20 +494,22 @@ function stopTracking(sendStop) {
 
 function onRssi(p) {
   const tr = st.track;
-  if (!tr || p.length !== 4 || p[0].toUpperCase() !== tr.ap.bssid) return;
+  if (!tr || p.length !== 4 || p[0].toUpperCase() !== tr.target.mac) return;
   tr.count++;
   if (p[2] !== "-") {
     tr.vals.push(parseInt(p[2], 10));
+    tr.validAt = Date.now();
     if (tr.vals.length > 5) tr.vals.shift();
   }
   const rate = tr.count / Math.max(1, (Date.now() - tr.t0) / 1000);
-  $("track-rate").textContent = rate.toFixed(1) + " Werte/s" + (p[2] === "-" ? " · letzter Wert: kein Frame empfangen" : "");
+  $("track-rate").textContent = rate.toFixed(1) + " values/s" + (p[2] === "-" ? " · last value: no frame received" : "");
   if (!tr.vals.length) return;
   const avg = tr.vals.reduce((a, b) => a + b, 0) / tr.vals.length;
+  tr.avg = avg;
   $("track-rssi").textContent = String(Math.round(avg));
   if (tr.prevAvg !== null && tr.count % 4 === 0) {
     const d = avg - tr.prevAvg;
-    $("track-trend").textContent = d > 2 ? "▲ stärker" : d < -2 ? "▼ schwächer" : "● gleich";
+    $("track-trend").textContent = d > 2 ? "▲ stronger" : d < -2 ? "▼ weaker" : "● steady";
     tr.prevAvg = avg;
   } else if (tr.prevAvg === null) tr.prevAvg = avg;
 }
@@ -494,7 +550,7 @@ async function init() {
     st.manifest = await r.json();
     renderDownloads();
   } catch (e) {
-    setStatus($("flash-status"), "Firmware-Dateien nicht gefunden (files/manifest.json).", "err");
+    setStatus($("flash-status"), "Firmware files not found (files/manifest.json).", "err");
   }
   $("btn-connect").addEventListener("click", connect);
   $("btn-disconnect").addEventListener("click", disconnect);
@@ -507,11 +563,11 @@ async function init() {
     $("track").hidden = true;
     $("sta").hidden = true;
     st.scanning = true;
-    setStatus($("ident"), "Scanne 2,4 + 5 GHz …");
+    setStatus($("ident"), "Scanning 2.4 + 5 GHz …");
     send("LISTAP");
     st.scanTimer = setTimeout(() => {
       st.scanning = false;
-      setStatus($("ident"), "Keine Antwort auf den Scan (30 s). Läuft die richtige Firmware? Kennung abfragen.", "err");
+      setStatus($("ident"), "No answer to the scan (30 s). Is the right firmware running? Use Identify.", "err");
       updateButtons();
     }, 30000);
     updateButtons();

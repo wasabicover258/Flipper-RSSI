@@ -1,76 +1,93 @@
-# Hardware-Testplan
+# Hardware test plan
 
-Nur in eigenen oder ausdrücklich erlaubten Umgebungen testen. Die neue FAP sendet nur
-`HELLO`, `LISTAP`, `STOP` (bzw. `RSSI_START`/`RSSI_STOP`/`STA_START`/`STA_STOP`/`PING` bei eigener Firmware) – alles passiv.
-Übersicht, was schon wie getestet ist: `TESTMATRIX.md`.
+Test only in your own environment or where you have explicit permission. The new FAP sends only
+`HELLO`, `LISTAP`, `STOP` (plus `RSSI_START`/`RSSI_STOP`/`STA_START`/`STA_STOP`/`PING` with the own firmware) – all passive.
+Overview of what has been tested and how: `TESTMATRIX.md`.
 
-## 1. Ausgangszustand dokumentieren (vor jeder Installation)
+## 1. Record the starting state (before any installation)
 
-- [ ] Flipper-Firmware + Version (Einstellungen → Info) notieren.
-- [ ] Original-App 2.9.0 starten → About: Board-Firmware-Version notieren.
-- [ ] Original-FAP-Datei + `SHA256SUMS.txt` aus Release v2.9.0 lokal sichern.
-- [ ] Board-Revision / Aufdruck fotografieren.
+- [ ] Write down the Flipper firmware and version (Settings → Info).
+- [ ] Start the original app 2.9.0 → About: write down the board firmware version.
+- [ ] Save the original FAP file + `SHA256SUMS.txt` from release v2.9.0 locally.
+- [ ] Take a photo of the board revision / print.
 
-## 2. Installation der neuen FAP
+## 2. Installing the new FAP
 
-- [ ] `wifi_rssi_finder.fap` installieren; Original-App bleibt im Menü und startet weiter normal.
-- [ ] Neue App starten **ohne** Board: Menü erscheint, „Scan starten“ → Timeout-Fehler nach ≤ 25 s, kein Hänger.
-- [ ] Board-Info zeigt „keine IDENT-Antwort“.
-- [ ] Back aus jedem Bildschirm, App beenden, danach Original-App starten → funktioniert (UART/Expansion wieder frei).
+- [ ] Install `wifi_rssi_finder.fap`; the original app stays in the menu and still starts normally.
+- [ ] Start the new app **without** a board: the menu appears, “Scan WiFi” → timeout error after ≤ 25 s, no hang.
+- [ ] Board info shows “no IDENT answer”.
+- [ ] Back from every screen, exit the app, then start the original app → works (UART/expansion free again).
 
-## 3. Mit Board (Original-Firmware)
+## 3. With the board (original firmware)
 
-| # | Testfall | Erwartung |
+| # | Test case | Expectation |
 |---|---|---|
-| 3.1 | Start | Board-Info: `brand=5GHOST`, `fw=…`, Modus „kompatibel (LISTAP)“ |
-| 3.2 | Scan | nach ~11 s AP-Liste; 2,4- und 5-GHz-Einträge; BSSID unten sichtbar |
-| 3.3 | kein AP in Reichweite (Schirmung / Keller) | leere Liste, kein Absturz |
-| 3.4 | viele APs (> 64) | 64 Einträge, Board-Info zeigt „verworfen n“ |
-| 3.5 | Mesh: gleiche SSID, mehrere BSSIDs | getrennte Zeilen |
-| 3.6 | eigener Test-AP mit SSID `a|b` und `Café` | Anzeige `a|b` bzw. `Caf??`; Debug-Rohzeile notieren (offene Frage 1) |
-| 3.7 | verstecktes eigenes Netz | `<versteckt>` |
-| 3.8 | Suche auf eigenen AP | Wert ca. alle 11 s, „vor Ns“ zählt hoch, Trend/Peak reagieren beim Bewegen |
-| 3.9 | eigenen AP ausschalten während Suche | „nicht gesehen“-Zählung steigt, Wert springt **nicht** auf 0 dBm |
-| 3.10 | Back während laufendem Sweep | Liste zeigt „warte..“, danach wieder bedienbar; kein doppelter LISTAP (Debug-Log) |
-| 3.11 | Board während Suche abziehen | nach 3 Timeouts Fehlermeldung, Back funktioniert |
-| 3.12 | CSV-Log an, 2 min suchen | Datei unter `/ext/apps_data/wifi_rssi_finder/track_*.csv`, Fehlwerte als leere Felder |
-| 3.13 | Einstellungen ändern, App neu starten | Werte bleiben erhalten (`settings.txt`) |
-| 3.14 | App mehrfach starten/beenden | Original-App danach weiterhin funktionsfähig |
-| 3.15 | Antwort auf `STOP` während Sweep | Debug-Log notieren (offene Frage 3) |
+| 3.1 | start | Board info: `brand=5GHOST`, `fw=…`, mode “compat (LISTAP)” |
+| 3.2 | scan | AP list after ~11 s; 2.4 and 5 GHz entries |
+| 3.3 | no AP in range (shielding / basement) | empty list, no crash |
+| 3.4 | many APs (> 64) | 64 entries, Board info shows “dropped n” |
+| 3.5 | mesh: same SSID, several BSSIDs | separate rows |
+| 3.6 | own test AP with SSID `a|b` and `Café` | shown as `a|b` or `Caf??`; write down the debug raw line (open question 1) |
+| 3.7 | own hidden network | `<hidden>` |
+| 3.8 | search for your own AP | value about every 11 s, “Ns ago” counts up, trend/peak react to movement; beep only while the value is ≤ 3 s old (so mostly short bursts in compat mode) |
+| 3.9 | switch off your own AP during the search | the “not seen” count rises, the value does **not** jump to 0 dBm, the beep stops |
+| 3.10 | Back during a running sweep | the list shows activity dots, usable afterwards; no double LISTAP (debug log) |
+| 3.11 | unplug the board during the search | error message after 3 timeouts, Back works |
+| 3.12 | CSV log on, search for 2 min | file under `/ext/apps_data/wifi_rssi_finder/track_*.csv`, missing values as empty fields |
+| 3.13 | change settings, restart the app | values are kept (`settings.txt`) |
+| 3.14 | start/exit the app several times | the original app still works afterwards |
+| 3.15 | answer to `STOP` during a sweep | write down the debug log (open question 3) |
 
-## 4. Eigene Firmware (Ablauf: `FLASH_AND_TEST.md`)
+## 4. Own firmware (flow: `FLASH_AND_TEST.md`)
 
-- [ ] Recovery-Nachweis in `RECOVERY.md` eingetragen; separates BW16-Board zuerst, falls vorhanden
-- [ ] `python tools/wrf_serial_test.py --port COMx` → 0 FAIL, Log aufheben
-- [ ] über USB (`Serial`, 115200) im seriellen Monitor: `HELLO` → `IDENT:brand=WRF…`, `LISTAP` liefert `AP2:`-Zeilen
-      mit realistischen SSIDs/Kanälen/RSSI auf 2,4 **und** 5 GHz, Abschluss `SCAN:OK` nach ~11 s
-- [ ] `RSSI_START <bssid> <kanal>` auf eigenen AP: Werte ändern sich beim Entfernen/Annähern
-- [ ] Verdrahtung Flipper 13/14 ↔ BW16 PB1/PB2 (`Serial1`) prüfen und hier eintragen
-- [ ] IDENT zeigt `brand=WRF;proto=2`, Board-Info „schnell (RSSI_START)“
-- [ ] Suche liefert ~2 Werte/s; Back sendet `RSSI_STOP`, Board antwortet `RSSI:END`
-- [ ] App ohne Back beenden (z. B. Flipper neu starten) → Board beendet Stream nach ≤ 60 s selbst
-- [ ] unbekannte Firmwareversion (z. B. `proto=3`) → App bleibt bedienbar
+- [ ] Recovery proof recorded in `RECOVERY.md`; separate BW16 board first, if available
+- [ ] `python tools/wrf_serial_test.py --port COMx` → 0 FAIL, keep the log
+- [ ] over USB (`Serial`, 115200) in a serial monitor: `HELLO` → `IDENT:brand=WRF…`, `LISTAP` gives `AP2:` lines
+      with realistic SSIDs/channels/RSSI on 2.4 **and** 5 GHz, ending with `SCAN:OK` after ~11 s
+- [ ] `RSSI_START <bssid> <channel>` on your own AP: values change when moving away/closer
+- [ ] check the wiring Flipper 13/14 ↔ BW16 PB1/PB2 (`Serial1`) and write it down here
+- [ ] IDENT shows `brand=WRF;proto=2`, Board info “fast (RSSI_START)”
+- [ ] the search gives ~2 values/s; Back sends `RSSI_STOP`, the board answers `RSSI:END`
+- [ ] exit the app without Back (e.g. restart the Flipper) → the board ends the stream by itself after ≤ 60 s
+- [ ] unknown firmware version (e.g. `proto=3`) → the app stays usable
 
-## 5. Stationsübersicht und neue Oberfläche (Firmware 0.2.0, FAP 0.2.0)
+## 5. Station overview and UI (firmware 0.2.0, FAP 0.3.0)
 
-Vorher: eigenes Handy mit dem eigenen WLAN verbinden und ein Video laufen lassen (erzeugt Datenverkehr).
+Before: connect your own phone to your own WiFi and play a video (creates data traffic).
 
-| # | Testfall | Erwartung |
+| # | Test case | Expectation |
 |---|---|---|
-| 5.1 | Board-Info | `Stationsscan: verfuegbar` |
-| 5.2 | Netze → eigenes Netz → OK | AP-Details: BSSID, Kanal, Schutz, „Stationen: nicht gesucht“ |
-| 5.3 | Rechts (Stationen) | „startet, Kanal n“, nach ≤ 2 s „Kanal n \| 1s \| … Fr.“ |
-| 5.4 | Handy surft | Handy-MAC (meist „zufällig“) erscheint als „wahrsch. zugeordnet“ (gefüllter Punkt), RSSI-Wert, „0s“ |
-| 5.5 | Handy näher/weiter weg | RSSI der Handy-Zeile ändert sich |
-| 5.6 | Handy-WLAN ausschalten | ggf. „Abmeldung gesehen“ (Kreuz); RSSI nach 10 s `--`; Eintrag verschwindet nach 5 min |
-| 5.7 | Handy-WLAN wieder an | „Anmeldung gesehen“ (halber Punkt), dann „wahrsch. zugeordnet“ |
-| 5.8 | OK auf Station, Hoch/Runter | 10 Detailzeilen, „Verbindung: unbekannt (passiv)“; OK = Legende |
-| 5.9 | Links/Rechts in der Liste | Filter „nur zugeordnet“ ↔ alle, Auswahl bleibt auf derselben MAC |
-| 5.10 | Board während Stationsübersicht abziehen | nach ≤ 4 s „KEINE ANTWORT“, Zurück funktioniert |
-| 5.11 | Zurück aus Stationen | Board meldet `STAS:END` (Debug-Rohzeilen), danach RSSI-Suche weiter möglich |
-| 5.12 | 2,4-GHz- und 5-GHz-Netz je einmal | notieren, ob Stationen mit `D` (Uplink) erscheinen oder nur mit `R` |
-| 5.13 | FAP 0.2.0 mit Original-Firmware | AP-Details „FW 0.2 nötig“, Rechts zeigt keinen Stationsmodus; Scan und Suche wie 0.1.0 |
-| 5.14 | Regression: RSSI-Suche auf eigenen Router | wie 4.x: ~2 Werte/s, Trend/Peak, Zurück sendet `RSSI_STOP` |
-| 5.15 | Lesbarkeit | alle Ansichten ohne abgeschnittene Zeichen; lange SSIDs enden mit `..` |
+| 5.1 | Board info | `Station scan: available` |
+| 5.2 | Networks → own network → OK | AP details: BSSID, channel, security, “Stations: not scanned” |
+| 5.3 | Right (stations) | “starting, channel n”, after ≤ 2 s “Ch n \| 1s \| … fr” |
+| 5.4 | phone is streaming | the phone's MAC (usually random) appears as “likely associated” (filled dot), an RSSI value, “0s” |
+| 5.5 | phone closer/further away | the RSSI of the phone's row changes |
+| 5.6 | switch off the phone's WiFi | maybe “leave seen” (cross); RSSI `--` after 10 s; the entry disappears after 5 min |
+| 5.7 | switch the phone's WiFi on again | “join seen” (half dot), then “likely associated” |
+| 5.8 | OK on a station, Up/Down | 10 detail rows, “Link: unknown (passive)”; Right = legend |
+| 5.9 | Left/Right in the list | filter “associated only” ↔ all, the selection stays on the same MAC |
+| 5.10 | unplug the board during the station overview | after ≤ 4 s “NO RESPONSE”, Back works |
+| 5.11 | Back from stations | the board reports `STAS:END` (debug raw lines), RSSI search still possible afterwards |
+| 5.12 | one 2.4 GHz and one 5 GHz network | write down whether stations with `D` (uplink) appear or only with `R` |
+| 5.13 | FAP 0.3.0 with the original firmware | AP details “needs FW 0.2”, Right shows no station mode; scan and search as before |
+| 5.14 | regression: RSSI search on your own router | as 4.x: ~2 values/s, trend/peak, Back sends `RSSI_STOP` |
+| 5.15 | readability | all views without cut characters; long SSIDs end with `..` |
 
-Ergebnisse mit Datum, Firmwareständen und Auffälligkeiten in `CHANGELOG.md` unter „Hardwaretests“ eintragen.
+## 6. Station search and beep (firmware 0.2.0, FAP 0.3.0)
+
+Before: phone on your own WiFi, video playing. Flipper volume (Settings → Sound) not muted.
+
+| # | Test case | Expectation |
+|---|---|---|
+| 6.1 | AP search on your own router, walk towards it | beep gets higher and faster; walking away: lower and slower |
+| 6.2 | Left/Right on the search screen | “Sound off” / “Sound on” in the hint bar, beep stops/starts; setting kept after restart |
+| 6.3 | Flipper volume to 0 / silent mode | no beep (notification service respects the setting); write down what happens |
+| 6.4 | stations → phone → OK → OK (Search) | title “STA xx:xx:xx”, the phone's MAC at the bottom, values while the phone streams, beep |
+| 6.5 | carry the phone away / hide it, or bring the Flipper closer | the value and the beep follow the distance trend |
+| 6.6 | pause the video, dark screen | values get rare; after 8 s “OLD” and the beep pauses; write down how often the phone still sends |
+| 6.7 | Back from the station search | station details again, the overview keeps running (activity dots, same table) |
+| 6.8 | a station with `R` only (no RSSI in the list) | OK still starts a search; expect “waiting”/no values – write down |
+| 6.9 | CSV log on during a station search | file contains the station MAC in the `target` column |
+| 6.10 | station search for 2 min without input | the stream keeps running (PING every few seconds), no `RSSI:END` |
+
+Record results with date, firmware versions and anything unusual in `CHANGELOG.md` under “Hardware tests”.

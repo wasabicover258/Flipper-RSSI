@@ -75,7 +75,7 @@ class SerialLink(Link):
         try:
             import serial  # pyserial
         except ImportError:
-            sys.exit("pyserial fehlt:  python -m pip install pyserial")
+            sys.exit("pyserial missing:  python -m pip install pyserial")
         s = serial.Serial()
         s.port = port
         s.baudrate = 115200
@@ -94,7 +94,7 @@ class SerialLink(Link):
             try:
                 data = self.s.read(256)
             except Exception as e:  # unplugged
-                self.log.note("Lesefehler: %s" % e)
+                self.log.note("read error: %s" % e)
                 self.alive = False
                 return
             if data:
@@ -234,12 +234,12 @@ def parse_ap(line):
 
 def sec_label(sec):
     names = [n for bit, n in SEC_BITS if sec & bit]
-    return "/".join(names) if names else ("OFFEN" if sec == 0 else "0x%X" % sec)
+    return "/".join(names) if names else ("OPEN" if sec == 0 else "0x%X" % sec)
 
 
 def show_ssid(b):
     if not b:
-        return "<versteckt>"
+        return "<hidden>"
     try:
         return b.decode("utf-8")
     except UnicodeDecodeError:
@@ -267,24 +267,24 @@ def test_hello(link, r):
             kv = dict(p.split("=", 1) for p in line[6:].split(";") if "=" in p)
             r.ok("HELLO -> IDENT", line)
             return kv
-        r.warn("HELLO ohne Antwort", "Versuch %d" % attempt)
-    r.fail("HELLO -> IDENT", "keine Antwort (falscher Port? Board in Download-Modus? RST druecken)")
+        r.warn("HELLO without answer", "attempt %d" % attempt)
+    r.fail("HELLO -> IDENT", "no answer (wrong port? board in download mode? press RST)")
     return None
 
 
 def test_basic_wrf(link, r):
     link.send("CAPS")
     line = wait_for(link, lambda l: l.startswith("CAPS:"), 2)
-    (r.ok if line and "rssi_track" in line else r.fail)("CAPS", line or "keine Antwort")
+    (r.ok if line and "rssi_track" in line else r.fail)("CAPS", line or "no answer")
     link.send("PING")
     line = wait_for(link, lambda l: l == "PONG", 2)
-    (r.ok if line else r.fail)("PING -> PONG", line or "keine Antwort")
+    (r.ok if line else r.fail)("PING -> PONG", line or "no answer")
     link.send("WRF_SELFTEST_UNKNOWN")
     line = wait_for(link, lambda l: l.startswith("ERR:"), 2)
-    (r.ok if line == "ERR:UNKNOWN" else r.fail)("unbekannter Befehl -> ERR:UNKNOWN", line or "keine Antwort")
+    (r.ok if line == "ERR:UNKNOWN" else r.fail)("unknown command -> ERR:UNKNOWN", line or "no answer")
     link.send("RSSI_START 11:22")
     line = wait_for(link, lambda l: l.startswith("ERR:"), 2)
-    (r.ok if line == "ERR:CMD:args" else r.fail)("falsche Argumente -> ERR:CMD:args", line or "keine Antwort")
+    (r.ok if line == "ERR:CMD:args" else r.fail)("wrong arguments -> ERR:CMD:args", line or "no answer")
 
 
 def test_scan(link, r, wrf, rounds):
@@ -295,7 +295,7 @@ def test_scan(link, r, wrf, rounds):
     end_line = wait_for(link, lambda l: l.startswith("SCAN:"), 30.0 * rounds, lines)
     dur = time.time() - t0
     if end_line is None:
-        r.fail(cmd, "kein SCAN:OK innerhalb %d s" % (30 * rounds))
+        r.fail(cmd, "no SCAN:OK within %d s" % (30 * rounds))
         return []
     if end_line != "SCAN:OK":
         r.fail(cmd, end_line)
@@ -306,32 +306,32 @@ def test_scan(link, r, wrf, rounds):
             ap = parse_ap(l)
             (aps.append(ap) if ap else bad.append(l))
     limit = 25.0 * rounds
-    (r.ok if dur <= limit else r.warn)("%s Dauer" % cmd, "%.1f s (FAP-Timeout %d s)" % (dur, limit))
-    (r.ok if not bad else r.fail)("AP-Zeilen gueltig", "%d gueltig, %d ungueltig" % (len(aps), len(bad)))
+    (r.ok if dur <= limit else r.warn)("%s duration" % cmd, "%.1f s (FAP-Timeout %d s)" % (dur, limit))
+    (r.ok if not bad else r.fail)("AP lines valid", "%d valid, %d invalid" % (len(aps), len(bad)))
     for l in bad[:5]:
-        r.info("ungueltig", l)
+        r.info("invalid", l)
     if wrf:
         (r.ok if all(a["ext"] for a in aps) else r.fail)("Format AP2 (wrf/2)")
         odd = [a for a in aps if a["ch"] not in WRF_CHANNELS]
-        (r.ok if not odd else r.warn)("Kanaele plausibel", "%d ausserhalb der Sweep-Liste" % len(odd))
+        (r.ok if not odd else r.warn)("channels plausible", "%d outside the sweep list" % len(odd))
     rng = [a for a in aps if not (-120 <= a["rssi"] <= -1)]
-    (r.ok if not rng else r.fail)("RSSI im Bereich -120..-1", "%d ausserhalb" % len(rng))
+    (r.ok if not rng else r.fail)("RSSI in range -120..-1", "%d outside" % len(rng))
     pmf_bad = [a for a in aps if a["pmf"] not in (None, 0, 1, 2)]
     (r.ok if not pmf_bad else r.fail)("PMF 0/1/2")
     dup = len(aps) - len({a["bssid"] for a in aps})
-    (r.ok if dup == 0 else r.fail)("BSSID eindeutig", "%d doppelt" % dup)
+    (r.ok if dup == 0 else r.fail)("BSSID unique", "%d duplicates" % dup)
     idx_ok = [a["idx"] for a in aps] == list(range(len(aps)))
-    (r.ok if idx_ok else r.warn)("Index fortlaufend 0..n-1")
+    (r.ok if idx_ok else r.warn)("index continuous 0..n-1")
     n24 = sum(1 for a in aps if a["ch"] <= 14)
     n5 = len(aps) - n24
-    (r.ok if aps else r.warn)("Netze gefunden", "%d gesamt, %d x 2,4 GHz, %d x 5 GHz" % (len(aps), n24, n5))
+    (r.ok if aps else r.warn)("networks found", "%d total, %d x 2.4 GHz, %d x 5 GHz" % (len(aps), n24, n5))
     if aps and n5 == 0:
-        r.warn("keine 5-GHz-Netze", "falls 5-GHz-Router in Reichweite: Hinweis auf Kanal-/Laenderproblem")
+        r.warn("no 5 GHz networks", "if a 5 GHz router is in range: hints at a channel/country problem")
     diag = [l for l in lines if l.startswith("# sweep finished")]
     if diag:
-        r.info("Firmware-Diagnose", diag[-1][2:])
+        r.info("firmware diagnosis", diag[-1][2:])
     print()
-    print("    %-3s %-32s %-17s %4s %-10s %5s %s" % ("#", "SSID", "BSSID", "Kan", "Sicherheit", "RSSI", "PMF"))
+    print("    %-3s %-32s %-17s %4s %-10s %5s %s" % ("#", "SSID", "BSSID", "Ch", "Security", "RSSI", "PMF"))
     for a in sorted(aps, key=lambda a: -a["rssi"]):
         print("    %-3d %-32s %-17s %4d %-10s %5d %s" % (a["idx"], show_ssid(a["ssid"])[:32], a["bssid"], a["ch"],
                                                      sec_label(a["sec"]), a["rssi"], "-" if a["pmf"] is None else a["pmf"]))
@@ -344,22 +344,23 @@ def test_busy_and_stop(link, r):
     time.sleep(0.3)
     link.send("LISTAP")
     line = wait_for(link, lambda l: l.startswith("ERR:") or l.startswith("SCAN:"), 3)
-    (r.ok if line == "ERR:LISTAP:busy" else r.fail)("zweites LISTAP waehrend Sweep -> busy", line or "keine Antwort")
+    (r.ok if line == "ERR:LISTAP:busy" else r.fail)("second LISTAP during sweep -> busy", line or "no answer")
     link.send("STOP")
     rest = link.drain(2.0)
     late = [l for l in rest if l.startswith("AP") or l.startswith("SCAN:")]
-    (r.ok if not late else r.warn)("STOP bricht Sweep ab", "%d Zeilen nach STOP" % len(late))
+    (r.ok if not late else r.warn)("STOP aborts the sweep", "%d lines after STOP" % len(late))
     link.send("PING")
     line = wait_for(link, lambda l: l == "PONG", 2)
-    (r.ok if line else r.fail)("nach STOP wieder bereit", line or "keine Antwort")
+    (r.ok if line else r.fail)("ready again after STOP", line or "no answer")
 
 
-def test_track(link, r, bssid, ch, seconds):
+def test_track(link, r, bssid, ch, seconds, station=False):
     link.send("RSSI_START %s %d" % (bssid, ch))
     t0 = time.time()
     vals, missing, wrong, errs = [], 0, 0, []
     last_ping = t0
-    print("    Verfolge %s auf Kanal %d fuer %d s (naeher ran / weiter weg gehen):" % (bssid, ch, seconds))
+    print("    Tracking %s %s on channel %d for %d s (walk closer / further away):" % (
+        "station" if station else "AP", bssid, ch, seconds))
     while time.time() - t0 < seconds:
         if time.time() - last_ping > 5:
             link.send("PING")
@@ -378,7 +379,7 @@ def test_track(link, r, bssid, ch, seconds):
             continue
         if p[2] == "-":
             missing += 1
-            print("      %5.1f s   ---  (kein Frame)" % (time.time() - t0))
+            print("      %5.1f s   ---  (no frame)" % (time.time() - t0))
         else:
             v = int(p[2])
             vals.append(v)
@@ -389,15 +390,17 @@ def test_track(link, r, bssid, ch, seconds):
         return
     total = len(vals) + missing
     rate = total / float(seconds)
-    (r.ok if 1.5 <= rate <= 2.5 else r.warn)("RSSI-Rate", "%.2f Zeilen/s (Soll ~2)" % rate)
-    (r.ok if wrong == 0 else r.fail)("RSSI-Zeilen gehoeren zur Ziel-BSSID", "%d fremd" % wrong)
+    (r.ok if 1.5 <= rate <= 2.5 else r.warn)("RSSI rate", "%.2f lines/s (expected ~2)" % rate)
+    (r.ok if wrong == 0 else r.fail)("RSSI lines belong to the target", "%d foreign" % wrong)
     if vals:
-        r.ok("RSSI-Werte", "%d Werte, min %d, max %d, %d ohne Frame" % (len(vals), min(vals), max(vals), missing))
+        r.ok("RSSI values", "%d values, min %d, max %d, %d without frame" % (len(vals), min(vals), max(vals), missing))
+    elif station:
+        r.warn("RSSI values", "only gaps - the station did not transmit (it only gives values while it sends)")
     else:
-        r.fail("RSSI-Werte", "nur Luecken - AP auf diesem Kanal nicht empfangen?")
+        r.fail("RSSI values", "only gaps - AP not received on this channel?")
     link.send("RSSI_STOP")
     line = wait_for(link, lambda l: l == "RSSI:END", 2)
-    (r.ok if line else r.fail)("RSSI_STOP -> RSSI:END", line or "keine Antwort")
+    (r.ok if line else r.fail)("RSSI_STOP -> RSSI:END", line or "no answer")
 
 
 STA_FLAGS = "DRAUPL"
@@ -425,12 +428,12 @@ def parse_sta2(fields):
 
 def sta_assess(s):
     if s["last"] == "L":
-        return "Abmeldung gesehen"
+        return "leave seen"
     if "D" in s["flags"] or "R" in s["flags"]:
-        return "wahrsch. zugeordnet"
+        return "likely associated"
     if "A" in s["flags"] or "U" in s["flags"]:
-        return "Anmeldung gesehen"
-    return "nur beobachtet"
+        return "join seen"
+    return "observed only"
 
 
 def test_stations(link, r, bssid, ch, seconds):
@@ -438,7 +441,7 @@ def test_stations(link, r, bssid, ch, seconds):
     t0 = time.time()
     last_ping = t0
     status, bad, stations, errs = [], [], {}, []
-    print("    Passive Stationsuebersicht fuer %s auf Kanal %d, %d s:" % (bssid, ch, seconds))
+    print("    Passive station overview for %s on channel %d, %d s:" % (bssid, ch, seconds))
     while time.time() - t0 < seconds:
         if time.time() - last_ping > 5:
             link.send("PING")
@@ -450,7 +453,7 @@ def test_stations(link, r, bssid, ch, seconds):
             errs.append(line)
             break
         if line == "STAS:END":
-            errs.append("STAS:END vor STA_STOP")
+            errs.append("STAS:END before STA_STOP")
             break
         if line.startswith("STAS:"):
             p = line[5:].split("|")
@@ -466,32 +469,33 @@ def test_stations(link, r, bssid, ch, seconds):
                 stations[s["mac"]] = s
     if errs:
         r.fail("STA_START", errs[0])
-        return
+        return {}
     rate = len(status) / float(seconds)
-    (r.ok if 0.6 <= rate <= 1.4 else r.warn)("STAS-Statuszeilen", "%.2f/s (Soll ~1)" % rate)
-    (r.ok if not bad else r.fail)("STA-Zeilen gueltig", "%d ungueltig" % len(bad))
+    (r.ok if 0.6 <= rate <= 1.4 else r.warn)("STAS status lines", "%.2f/s (expected ~1)" % rate)
+    (r.ok if not bad else r.fail)("STA lines valid", "%d invalid" % len(bad))
     for l in bad[:5]:
-        r.info("ungueltig", l)
+        r.info("invalid", l)
     if status:
         st = status[-1]
-        r.info("Zaehler", "Kanal %d, %d Stationen, %d Frames gesamt, %d dieser BSSID, %d verdraengt" % tuple(st[:5]))
-        (r.ok if st[0] == ch else r.fail)("STAS-Kanal = Zielkanal", "%d" % st[0])
-        (r.ok if st[1] >= len(stations) else r.warn)("Stationszahl konsistent", "STAS %d, Zeilen %d" % (st[1], len(stations)))
-    (r.ok if stations else r.warn)("Stationen beobachtet", "%d (keine = leise Geraete oder anderer Kanal, kein Fehler)" % len(stations))
+        r.info("counters", "channel %d, %d stations, %d frames total, %d of this BSSID, %d replaced" % tuple(st[:5]))
+        (r.ok if st[0] == ch else r.fail)("STAS channel = target channel", "%d" % st[0])
+        (r.ok if st[1] >= len(stations) else r.warn)("station count consistent", "STAS %d, lines %d" % (st[1], len(stations)))
+    (r.ok if stations else r.warn)("stations observed", "%d (none = quiet devices or another channel, not an error)" % len(stations))
     if stations:
         print()
-        print("    %-17s %-20s %-6s %5s %7s" % ("MAC", "Einschaetzung", "Belege", "RSSI", "Frames"))
+        print("    %-17s %-20s %-6s %5s %7s" % ("MAC", "Assessment", "Evid.", "RSSI", "Frames"))
         for s in sorted(stations.values(), key=lambda s: -s["frames"]):
             print("    %-17s %-20s %-6s %5s %7d" % (s["mac"], sta_assess(s), s["flags"],
                                                   "-" if s["rssi"] is None else s["rssi"], s["frames"]))
         print()
     link.send("STA_STOP")
     line = wait_for(link, lambda l: l == "STAS:END", 3)
-    (r.ok if line else r.fail)("STA_STOP -> STAS:END", line or "keine Antwort")
+    (r.ok if line else r.fail)("STA_STOP -> STAS:END", line or "no answer")
+    return stations
 
 
 def monitor(link):
-    print("Monitor: Befehle eintippen (HELLO, LISTAP, RSSI_START <bssid> <kanal>, RSSI_STOP, STOP, PING). Ende: leere Zeile + Strg+C")
+    print("Monitor: type commands (HELLO, LISTAP, RSSI_START <mac> <channel>, RSSI_STOP, STA_START <bssid> <channel>, STA_STOP, STOP, PING). End: empty line + Ctrl+C")
     stop = threading.Event()
 
     def pr():
@@ -517,17 +521,19 @@ def monitor(link):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--port", help="serieller Port, z. B. COM5")
-    g.add_argument("--sim", help="Pfad zum Host-Simulator (build/wrf_sim.exe)")
-    ap.add_argument("--bssid", help="Ziel fuer den RSSI-Test (Standard: staerkstes Netz)")
-    ap.add_argument("--channel", type=int, help="Kanal der Ziel-BSSID (Standard: aus dem Scan)")
+    g.add_argument("--port", help="serial port, e.g. COM5")
+    g.add_argument("--sim", help="path to the host simulator (build/wrf_sim.exe)")
+    ap.add_argument("--bssid", help="target of the RSSI test (default: strongest network)")
+    ap.add_argument("--channel", type=int, help="channel of the target BSSID (default: from the scan)")
     ap.add_argument("--track-seconds", type=int, default=15)
     ap.add_argument("--rounds", type=int, default=1, choices=[1, 2, 3])
     ap.add_argument("--skip-track", action="store_true")
-    ap.add_argument("--sta-seconds", type=int, default=20, help="Dauer der passiven Stationsuebersicht (0 = aus)")
-    ap.add_argument("--monitor", action="store_true", help="interaktiv statt automatischem Test")
-    ap.add_argument("--verbose", action="store_true", help="alle Rohzeilen anzeigen")
-    ap.add_argument("--log", help="Logdatei (Standard: logs/serial_test_<zeit>.log)")
+    ap.add_argument("--sta-seconds", type=int, default=20, help="duration of the passive station overview (0 = off)")
+    ap.add_argument("--sta-track-seconds", type=int, default=15,
+                    help="RSSI search for the busiest station with an own RSSI after the overview (0 = off)")
+    ap.add_argument("--monitor", action="store_true", help="interactive instead of the automatic test")
+    ap.add_argument("--verbose", action="store_true", help="show all raw lines")
+    ap.add_argument("--log", help="log file (default: logs/serial_test_<time>.log)")
     a = ap.parse_args()
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -540,63 +546,74 @@ def main():
         boot = link.drain(1.5)  # banner, boot messages
         banner = [l for l in boot if l.startswith("# WRF")]
         if banner:
-            r.info("Startmeldung", banner[-1][2:])
+            r.info("boot message", banner[-1][2:])
         if a.monitor:
             monitor(link)
             return 0
-        print("== Kennung")
+        print("== Identity")
         ident = test_hello(link, r)
         if ident is None:
             return 2
         wrf = ident.get("brand") == "WRF"
         if not wrf:
-            r.info("Fremde Firmware", "brand=%s fw=%s - nur HELLO/LISTAP/STOP werden getestet" % (ident.get("brand"), ident.get("fw")))
+            r.info("other firmware", "brand=%s fw=%s - only HELLO/LISTAP/STOP are tested" % (ident.get("brand"), ident.get("fw")))
         else:
             (r.ok if ident.get("proto") == "2" else r.warn)("Protokollversion", "proto=%s" % ident.get("proto"))
-            print("== Grundbefehle")
+            print("== Basic commands")
             test_basic_wrf(link, r)
         print("== Scan")
         aps = test_scan(link, r, wrf, a.rounds)
         if wrf:
-            print("== Abbruch")
+            print("== Abort")
             test_busy_and_stop(link, r)
             if not a.skip_track:
-                print("== RSSI-Verfolgung")
+                print("== RSSI tracking")
                 target = None
                 if a.bssid:
                     target = next((x for x in aps if x["bssid"] == a.bssid.upper()), None)
                     ch = a.channel or (target["ch"] if target else None)
                     if ch is None:
-                        r.fail("Ziel", "%s nicht im Scan, bitte --channel angeben" % a.bssid)
+                        r.fail("target", "%s not in the scan, please give --channel" % a.bssid)
                     else:
                         test_track(link, r, a.bssid.upper(), ch, a.track_seconds)
                 elif aps:
                     target = max(aps, key=lambda x: x["rssi"])
                     test_track(link, r, target["bssid"], target["ch"], a.track_seconds)
                 else:
-                    r.warn("RSSI-Verfolgung uebersprungen", "kein Netz im Scan")
+                    r.warn("RSSI tracking skipped", "no network in the scan")
             feats = ident.get("feat", "").split(",")
             if a.sta_seconds <= 0:
                 pass
             elif "sta_scan" not in feats:
-                r.info("Stationsuebersicht uebersprungen", "Firmware ohne sta_scan (braucht WRF ab 0.2.0)")
+                r.info("station overview skipped", "firmware without sta_scan (needs WRF 0.2.0 or later)")
             else:
-                print("== Stationsuebersicht (passiv)")
+                print("== Station overview (passive)")
                 tgt = None
                 if a.bssid:
                     tgt = next((x for x in aps if x["bssid"] == a.bssid.upper()), None)
                     ch = a.channel or (tgt["ch"] if tgt else None)
-                    if ch is not None:
-                        test_stations(link, r, a.bssid.upper(), ch, a.sta_seconds)
+                    tgt_bssid = a.bssid.upper()
                 elif aps:
                     tgt = max(aps, key=lambda x: x["rssi"])
-                    test_stations(link, r, tgt["bssid"], tgt["ch"], a.sta_seconds)
+                    ch, tgt_bssid = tgt["ch"], tgt["bssid"]
+                else:
+                    ch = None
+                if ch is not None:
+                    seen = test_stations(link, r, tgt_bssid, ch, a.sta_seconds)
+                    if a.sta_track_seconds > 0 and "rssi_track" in feats:
+                        print("== Station RSSI search")
+                        cand = [x for x in seen.values() if x["rssi"] is not None]
+                        if cand:
+                            best = max(cand, key=lambda x: x["frames"])
+                            test_track(link, r, best["mac"], ch, a.sta_track_seconds, station=True)
+                        else:
+                            r.info("station search skipped", "no station with an own RSSI value seen")
         else:
             link.send("STOP")
     finally:
         link.close()
     print()
-    print("Ergebnis: %d OK, %d WARN, %d FAIL   Log: %s" % (
+    print("Result: %d OK, %d WARN, %d FAIL   Log: %s" % (
         sum(1 for s, _, _ in r.items if s == "OK"), sum(1 for s, _, _ in r.items if s == "WARN"), r.failed, log_path))
     return 1 if r.failed else 0
 

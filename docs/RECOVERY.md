@@ -1,60 +1,64 @@
-# Recovery / Rollback
+# Recovery / rollback
 
-## Neue FAP entfernen
+## Removing the new FAP
 
-Die neue App ersetzt nichts. Entfernen:
-- `SD/apps/GPIO/wifi_rssi_finder.fap` löschen
-- optional `SD/apps_data/wifi_rssi_finder/` (Einstellungen, CSV-Logs) löschen
+The new app replaces nothing. To remove it:
+- delete `SD/apps/GPIO/wifi_rssi_finder.fap`
+- optionally delete `SD/apps_data/wifi_rssi_finder/` (settings, CSV logs)
 
-Die Original-App (`appid 5ghost_wifi_lab`, Daten unter `apps_data/5ghost_wifi_lab/`) wird von der
-neuen App nie gelesen oder geschrieben.
+The original app (`appid 5ghost_wifi_lab`, data under `apps_data/5ghost_wifi_lab/`) is never read or written by
+the new app.
 
-## Original-FAP wiederherstellen
+## Restoring the original FAP
 
-Release v2.9.0 von `https://github.com/pingequalab/5ghost-wifi-lab/releases`:
+Release v2.9.0 from `https://github.com/pingequalab/5ghost-wifi-lab/releases`:
 - Official 1.5.1 / Unleashed / RogueMaster → `5ghost_wifi_lab-official-api88.2.fap`
 - Momentum mntm-012 / Official 1.4.3 → `5ghost_wifi_lab-momentum-api87.1.fap`
-Prüfsumme gegen `SHA256SUMS.txt` vergleichen, nach `SD/apps/GPIO/` kopieren.
+Compare the checksum with `SHA256SUMS.txt`, copy to `SD/apps/GPIO/`.
 
-## Original-Board-Firmware wiederherstellen
+## Restoring the original board firmware
 
-Laut Original-README (Z. 84) über den Browser-Flasher:
-`https://flash.pingequa.com/devices/bw16-5ghost` (Chromium/Firefox Desktop, USB).
+According to the original README (line 84) via the browser flasher:
+`https://flash.pingequa.com/devices/bw16-5ghost` (Chromium/Firefox desktop, USB).
 
-**Dieser Weg ist noch nicht getestet.** Bevor irgendeine eigene Firmware auf das 5Ghost-Board kommt:
-1. Den Flasher einmal mit der aktuellen Original-Firmware durchlaufen lassen.
-2. Danach Original-App → About: Version prüfen, Scan prüfen.
-3. Ergebnis (Datum, Flasher-Version, Firmware-Version, Browser) hier eintragen.
+**This way is not tested by this project yet.** Before any own firmware goes onto the 5Ghost board:
+1. Run the flasher once with the current original firmware.
+2. Then original app → About: check the version, check a scan.
+3. Record the result (date, flasher version, firmware version, browser) here.
 
-Eintrag genau so (Datum TT.MM.JJJJ, Ergebnis „erfolgreich“), sonst erkennt `tools/flash_firmware.ps1` ihn nicht:
-`| 15.12.2026 | Browser-Flasher, Chrome | 2.9.0 → 2.9.0 | erfolgreich |`
+Write the entry exactly like this (date YYYY-MM-DD or DD.MM.YYYY, result “success”), otherwise
+`tools/flash_firmware.ps1` does not recognise it:
+`| 2026-12-15 | browser flasher, Chrome | 2.9.0 → 2.9.0 | success |`
 
-| Datum | Flasher | Firmware vorher → nachher | Ergebnis |
+| Date | Flasher | Firmware before → after | Result |
 |---|---|---|---|
-| – | – | – | noch nicht durchgeführt |
+| – | – | – | not done yet |
 
-Solange diese Tabelle leer ist: **kein Flashen** eigener Firmware auf das 5Ghost-Board.
+As long as this table is empty: **no flashing** of own firmware with `tools/flash_firmware.ps1 -Target 5Ghost`.
+(The web flasher asks for the same confirmation as a checkbox.)
 
-### Belegte Board-Fakten (Flasher-Seite, abgerufen 15.12.2026)
+### Documented board facts (flasher page, read on 2026-12-15)
 
-- Download-Modus: automatisch per DTR/RTS über den CH340, sonst BURN halten → RST tippen → BURN loslassen.
-- Board **vom Flipper trennen**, bevor geflasht wird.
-- Flash 2 MB ab `0x08000000`, der Flasher **bewahrt den letzten Sektor (UID)**. Die Original-App liest
-  `auth=`/`uid=` aus der Board-Kennung; geht dieser Sektor verloren, ist die Original-App womöglich
-  nicht mehr nutzbar – das ließe sich mit dem Flasher eventuell **nicht** reparieren.
+- Download mode: automatic via DTR/RTS through the CH340, otherwise hold BURN → tap RST → release BURN.
+- **Unplug the board from the Flipper** before flashing.
+- Flash 2 MB from `0x08000000`; the flasher **keeps the last sector (UID)**. The original app reads
+  `auth=`/`uid=` from the board identity; if this sector were lost, the original app might not be usable
+  any more – and the flasher might **not** be able to repair that.
 
-### Zwischen eigenen Versionen wechseln
+### Switching between own versions
 
-Eigene Firmware 0.1.0 ↔ 0.2.0: gleiche drei Bereiche, gleicher Flasher, Bootloader-Images identisch.
-Ablauf zurück zu 0.1.0: `FLASH_AND_TEST.md` Abschnitt 6. FAP 0.2.0 läuft mit Firmware 0.1.0 (ohne Stationen)
-und mit der Original-Firmware (ohne RSSI-Schnellmodus und ohne Stationen).
+Own firmware 0.1.0 ↔ 0.2.0: same three regions, same flasher, identical boot loader images.
+Back to 0.1.0: `FLASH_AND_TEST.md` section 6. FAP 0.3.0 runs with firmware 0.2.0 (everything), 0.1.0 (no station
+list, so no station search either) and with the original firmware (no fast mode, no stations).
+FAP 0.3.0 needs **no** firmware change compared with 0.2.0.
 
-### Regeln für eigene Firmware
+### Rules for own firmware
 
-1. Erst auf einem **separaten** BW16-Board testen, nie zuerst auf dem einzigen 5Ghost-Board.
-2. Nie „Erase All Flash“ (`EraseFlash=Enable`) verwenden; nur `EraseFlash=Disable`.
-3. Das Upload-Werkzeug schreibt bei `EraseFlash=Disable` nur Bootloader und App (`0x08000000`–`0x080AB000`),
-   der UID-Sektor ab `0x081FF000` liegt außerhalb. Belegt durch Probelauf, Werkzeugmeldungen und die
-   Vorgängerquelle (`FIRMWARE.md` → Hochladen). Die exakte Quelle von Version 1.1.3 ist nicht veröffentlicht,
-   ein Restrisiko bleibt. Ein Auslesen des Sektors vorher/nachher ist mit den vorhandenen Werkzeugen nicht möglich.
-4. Rückweg: Browser-Flasher mit Original-Firmware (Tabelle oben muss einen erfolgreichen Durchlauf zeigen).
+1. Test on a **separate** BW16 board first, never first on the only 5Ghost board.
+2. Never use “Erase All Flash” (`EraseFlash=Enable`); only `EraseFlash=Disable`.
+3. With `EraseFlash=Disable` the upload tool writes only the boot loaders and the app (`0x08000000`–`0x080AB000`);
+   the UID sector from `0x081FF000` stays outside. Shown by a dry run, the tool's messages and the
+   predecessor source (`FIRMWARE.md` → upload). The exact source of version 1.1.3 is not published, so a
+   residual risk remains. Reading the sector before/after is not possible with these tools.
+   The web flasher compares the checksum of the last sector before and after instead.
+4. Way back: browser flasher with the original firmware (the table above must show a successful run).

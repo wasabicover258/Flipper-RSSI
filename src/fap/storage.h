@@ -16,6 +16,7 @@ typedef struct {
     bool csv_log;
     bool debug;
     bool allow_fast;
+    bool sound; /* beep during the RSSI search */
 } WrfSettings;
 
 void wrf_settings_defaults(WrfSettings* s);
@@ -23,7 +24,7 @@ bool wrf_settings_load(WrfSettings* s);
 bool wrf_settings_save(const WrfSettings* s);
 
 typedef struct WrfCsv WrfCsv;
-/* Opens a new track_<date>_<time>.csv. Returns NULL on SD errors. */
+/* Opens a new track_<date>_<time>.csv for a target (AP BSSID or station MAC). NULL on SD errors. */
 WrfCsv* wrf_csv_open(const char* ssid, const uint8_t bssid[6]);
 void wrf_csv_write(WrfCsv* csv, uint32_t t_ms, const uint8_t bssid[6], uint16_t channel, int16_t raw, int16_t smoothed);
 void wrf_csv_close(WrfCsv* csv);

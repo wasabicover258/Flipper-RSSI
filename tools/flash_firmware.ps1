@@ -27,32 +27,32 @@ $Out = Join-Path $Root "dist\firmware"
 $Ver = [regex]::Match((Get-Content (Join-Path $Root "src\firmware\config.h") -Raw), 'WRF_FW_VERSION\s+"([0-9.]+)"').Groups[1].Value
 if(-not $Ver) { throw "WRF_FW_VERSION not found in config.h" }
 
-function Stop-Flash([string]$msg) { Write-Host "ABGEBROCHEN: $msg" -ForegroundColor Red; exit 1 }
+function Stop-Flash([string]$msg) { Write-Host "ABORTED: $msg" -ForegroundColor Red; exit 1 }
 
 # 1. Recovery proof (5Ghost board only)
 if($Target -eq "5Ghost") {
     $rec = Get-Content (Join-Path $Root "docs\RECOVERY.md") -Encoding UTF8
-    $ok = $rec | Where-Object { $_ -match '^\|\s*\d{1,2}\.\d{1,2}\.\d{4}\s*\|' -and $_ -match '(?i)erfolgreich|\bOK\b' }
+    $ok = $rec | Where-Object { $_ -match '^\|\s*(\d{1,2}\.\d{1,2}\.\d{4}|\d{4}-\d{2}-\d{2})\s*\|' -and $_ -match '(?i)success|erfolgreich|\bOK\b' }
     if(-not $ok) {
-        Stop-Flash ("docs\RECOVERY.md enthaelt noch keinen erfolgreichen Durchlauf des Browser-Flashers. " +
-            "Erst Schritt 1 aus docs\FLASH_AND_TEST.md ausfuehren und eintragen.")
+        Stop-Flash ("docs\RECOVERY.md does not record a successful run of the browser flasher yet. " +
+            "Do step 1 of docs\FLASH_AND_TEST.md first and record it.")
     }
-    Write-Host "Recovery-Nachweis gefunden:" -ForegroundColor Green
+    Write-Host "Recovery proof found:" -ForegroundColor Green
     $ok | ForEach-Object { Write-Host "  $_" }
 }
 
 # 2. Port exists
 $ports = [System.IO.Ports.SerialPort]::GetPortNames()
-if($ports -notcontains $Port) { Stop-Flash "Port $Port nicht gefunden. Vorhanden: $($ports -join ', ')" }
+if($ports -notcontains $Port) { Stop-Flash "Port $Port not found. Present: $($ports -join ', ')" }
 
 # 3. Build (writes dist/firmware and the images in the package tool folder)
 if(-not $SkipBuild) {
     & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build_firmware.ps1") -WorkDir $WorkDir
-    if($LASTEXITCODE -ne 0) { Stop-Flash "Build fehlgeschlagen" }
+    if($LASTEXITCODE -ne 0) { Stop-Flash "build failed" }
 }
 
 $Drive = @('W','V','U','T','S','R') | Where-Object { -not (Test-Path "$($_):\") } | Select-Object -First 1
-if(-not $Drive) { Stop-Flash "kein freier Laufwerksbuchstabe fuer subst" }
+if(-not $Drive) { Stop-Flash "no free drive letter for subst" }
 subst "$($Drive):" $WorkDir
 try {
     $D = "$($Drive):"
@@ -73,31 +73,31 @@ directories:
     foreach($f in "km0_boot_all.bin", "km4_boot_all.bin", "km0_km4_image2.bin") {
         $h = (Get-FileHash "$($Tools.FullName)\$f" -Algorithm SHA256).Hash.ToLower()
         $want = $sums["wrf_bw16-$Ver-$f"]
-        if($h -ne $want) { Stop-Flash "$f im Werkzeugordner ($h) passt nicht zu dist\firmware ($want)" }
+        if($h -ne $want) { Stop-Flash "$f in the tool folder ($h) does not match dist\firmware ($want)" }
         Write-Host ("  {0,-20} {1}  OK" -f $f, $h)
     }
     $img = (Get-Item "$($Tools.FullName)\km0_km4_image2.bin").Length
     $end = 0x08006000 + $img
-    Write-Host ("  App-Bereich 0x08006000 .. 0x{0:X8} ({1} Byte); UID-Sektor ab 0x081FF000 liegt ausserhalb." -f $end, $img)
-    if($end -gt 0x081FF000) { Stop-Flash "Image wuerde den letzten Flash-Sektor erreichen" }
+    Write-Host ("  App area 0x08006000 .. 0x{0:X8} ({1} bytes); the UID sector from 0x081FF000 stays outside." -f $end, $img)
+    if($end -gt 0x081FF000) { Stop-Flash "image would reach the last flash sector" }
 
     # 5. Confirmation
     Write-Host ""
-    Write-Host "Ziel:   $Target an $Port" -ForegroundColor Yellow
+    Write-Host "Target: $Target on $Port" -ForegroundColor Yellow
     Write-Host "FQBN:   $Fqbn" -ForegroundColor Yellow
-    Write-Host "Board VOM FLIPPER GETRENNT und nur per USB-C angeschlossen?" -ForegroundColor Yellow
-    if($ManualDownloadMode) { Write-Host "Jetzt Download-Modus: BURN halten, RST kurz druecken, BURN loslassen." -ForegroundColor Yellow }
+    Write-Host "Board UNPLUGGED FROM THE FLIPPER and connected via USB-C only?" -ForegroundColor Yellow
+    if($ManualDownloadMode) { Write-Host "Now download mode: hold BURN, tap RST, release BURN." -ForegroundColor Yellow }
     $Erase = ($Fqbn -split ',') | Where-Object { $_ -match 'EraseFlash=' }
-    if($Erase -notmatch 'EraseFlash=Disable$') { Stop-Flash "EraseFlash muss Disable sein" }
-    $answer = Read-Host "Zum Flashen FLASH eintippen"
-    if($answer -cne "FLASH") { Stop-Flash "nicht bestaetigt" }
+    if($Erase -notmatch 'EraseFlash=Disable$') { Stop-Flash "EraseFlash must be Disable" }
+    $answer = Read-Host "Type FLASH to flash"
+    if($answer -cne "FLASH") { Stop-Flash "not confirmed" }
 
     # 6. Upload (EraseFlash=Disable is part of the FQBN)
     # Show the exact tool command first (dry run: nothing is sent), then upload for real.
     & $Cli --config-file "$D\ac.yaml" upload --fqbn $Fqbn -p $Port --input-file "$D\build\km0_km4_image2.bin" --dry-run --verbose
     & $Cli --config-file "$D\ac.yaml" upload --fqbn $Fqbn -p $Port --input-file "$D\build\km0_km4_image2.bin" --verbose
-    if($LASTEXITCODE -ne 0) { Stop-Flash "Upload fehlgeschlagen (Board bleibt im alten Zustand oder ist im Download-Modus; RST druecken)" }
-    Write-Host "Fertig. RST druecken, dann: python tools\wrf_serial_test.py --port $Port" -ForegroundColor Green
+    if($LASTEXITCODE -ne 0) { Stop-Flash "upload failed (the board keeps its old state or is in download mode; press RST)" }
+    Write-Host "Done. Press RST, then: python tools\wrf_serial_test.py --port $Port" -ForegroundColor Green
 }
 finally {
     subst "$($Drive):" /D
