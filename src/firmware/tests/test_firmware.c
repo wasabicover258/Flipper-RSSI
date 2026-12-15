@@ -6,11 +6,13 @@
  */
 #include "../app_main.h"
 #include "../beacon_parse.h"
+#include "../sta_track.h"
 #include "../uart_protocol.h"
 #include "wifi_scan_mock.h"
 
 #include "../../fap/protocol.h"
 #include "../../fap/session.h"
+#include "../../fap/sta_table.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -344,6 +346,214 @@ static void test_beacon(void) {
     CHECK(strcmp(wrf_security_label(l.u.ap.security), "WPA3") == 0);
 }
 
+/* ---------- passive station observation ---------- */
+
+static const uint8_t B_[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03};
+static const uint8_t S1[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01};
+static const uint8_t S2[6] = {0x3C, 0x22, 0xFB, 0x00, 0x00, 0x02};
+static const uint8_t OTHER[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x99};
+static const uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+static const uint8_t MCAST[6] = {0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB};
+
+static StaFrameResult hdr(StaTrack* t, uint8_t fc0, uint8_t fc1, const uint8_t* a1, const uint8_t* a2,
+                          const uint8_t* a3, int8_t rssi, uint32_t now) {
+    uint8_t h[40];
+    memset(h, 0xEE, sizeof(h)); /* body bytes must never matter */
+    mock_build_hdr(h, fc0, fc1, a1, a2, a3);
+    return sta_track_frame(t, h, sizeof(h), rssi, now);
+}
+
+static void test_sta_track(void) {
+    static StaTrack t;
+    sta_track_init(&t, B_);
+    /* data station -> AP (ToDS): D, RSSI is the station's */
+    CHECK(hdr(&t, 0x08, 0x01, B_, S1, OTHER, -58, 1000) == StaFrameStation);
+    CHECK(t.count == 1 && memcmp(t.e[0].mac, S1, 6) == 0);
+    CHECK(t.e[0].flags == STA_EV_DATA_TX && t.e[0].rssi_valid && t.e[0].rssi == -58 && t.e[0].rssi_ms == 1000);
+    /* QoS null data from the same station (power save) also counts as D */
+    CHECK(hdr(&t, 0xC8, 0x11, B_, S1, B_, -60, 1100) == StaFrameStation);
+    CHECK(t.e[0].frames == 2 && t.e[0].rssi == -60);
+    /* data AP -> station (FromDS): R, RSSI is the AP's -> not stored for the station */
+    CHECK(hdr(&t, 0x88, 0x02, S2, B_, OTHER, -40, 1200) == StaFrameStation);
+    CHECK(t.count == 2 && t.e[1].flags == STA_EV_DATA_RX && !t.e[1].rssi_valid);
+    /* group traffic from the AP: BSS frame but no station */
+    CHECK(hdr(&t, 0x08, 0x02, BCAST, B_, OTHER, -40, 1300) == StaFrameBssOnly);
+    CHECK(hdr(&t, 0x08, 0x02, MCAST, B_, OTHER, -40, 1300) == StaFrameBssOnly);
+    /* other BSSID ignored, both directions */
+    CHECK(hdr(&t, 0x08, 0x01, OTHER, S1, OTHER, -50, 1400) == StaFrameIgnored);
+    CHECK(hdr(&t, 0x08, 0x02, S1, OTHER, OTHER, -50, 1400) == StaFrameIgnored);
+    /* WDS and ad-hoc data: no station/AP relation */
+    CHECK(hdr(&t, 0x08, 0x03, B_, S1, B_, -50, 1500) == StaFrameBssOnly);
+    CHECK(hdr(&t, 0x08, 0x00, S1, S2, B_, -50, 1500) == StaFrameBssOnly);
+    /* control frames (ACK/RTS) ignored */
+    CHECK(hdr(&t, 0xB4, 0x00, B_, S1, B_, -50, 1500) == StaFrameIgnored);
+    /* beacon: AP only */
+    CHECK(hdr(&t, 0x80, 0x00, BCAST, B_, B_, -40, 1600) == StaFrameBssOnly);
+    CHECK(t.count == 2);
+    /* management: assoc request station -> AP, then assoc response AP -> station */
+    uint8_t s3[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x03};
+    CHECK(hdr(&t, 0x00, 0x00, B_, s3, B_, -70, 1700) == StaFrameStation);
+    CHECK(t.e[2].flags == STA_EV_ASSOC && t.e[2].rssi_valid && t.e[2].rssi == -70);
+    CHECK(hdr(&t, 0x10, 0x00, s3, B_, B_, -40, 1800) == StaFrameStation);
+    CHECK(t.e[2].rssi == -70); /* AP's frame does not overwrite */
+    /* auth */
+    uint8_t s4[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x04};
+    CHECK(hdr(&t, 0xB0, 0x00, B_, s4, B_, -66, 1900) == StaFrameStation);
+    CHECK(t.e[3].flags == STA_EV_AUTH);
+    /* probe request with wildcard BSSID is not tied to this AP */
+    uint8_t s5[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x05};
+    CHECK(hdr(&t, 0x40, 0x00, BCAST, s5, BCAST, -80, 2000) == StaFrameIgnored);
+    /* probe response from the AP to a station: P */
+    CHECK(hdr(&t, 0x50, 0x00, s5, B_, B_, -40, 2100) == StaFrameStation);
+    CHECK(t.e[4].flags == STA_EV_PROBE && !t.e[4].rssi_valid);
+    /* deauth AP -> station after data: last = L */
+    CHECK(hdr(&t, 0xC0, 0x00, S1, B_, B_, -40, 2200) == StaFrameStation);
+    CHECK(t.e[0].last == STA_EV_LEAVE && (t.e[0].flags & STA_EV_DATA_TX));
+    /* frames that are too short or have a wrong protocol version */
+    uint8_t h[24];
+    mock_build_hdr(h, 0x08, 0x01, B_, S1, B_);
+    CHECK(sta_track_frame(&t, h, 23, -50, 2300) == StaFrameIgnored);
+    CHECK(sta_track_frame(&t, NULL, 24, -50, 2300) == StaFrameIgnored);
+    h[0] = 0x09;
+    CHECK(sta_track_frame(&t, h, 24, -50, 2300) == StaFrameIgnored);
+    /* the AP itself is never a station */
+    CHECK(hdr(&t, 0x08, 0x01, B_, B_, B_, -50, 2400) == StaFrameBssOnly);
+    CHECK(t.count == 5);
+    CHECK(t.frames_all > t.frames_bss && t.frames_bss > 0);
+
+    /* letters */
+    char s[7];
+    sta_ev_string(STA_EV_DATA_TX | STA_EV_PROBE | STA_EV_LEAVE, s);
+    CHECK_STR(s, "DPL");
+    sta_ev_string(0, s);
+    CHECK_STR(s, "-");
+    CHECK(sta_ev_letter(STA_EV_DATA_RX) == 'R' && sta_ev_letter(0) == '-');
+
+    /* expiry */
+    CHECK(sta_track_expire(&t, 1200 + STA_TRACK_MAX_AGE_MS - 1) == 0);
+    CHECK(sta_track_expire(&t, 1800 + STA_TRACK_MAX_AGE_MS) == 2); /* S2 (last 1200) and s3 (last 1800) */
+    CHECK(t.count == 3 && memcmp(t.e[0].mac, S1, 6) == 0);
+
+    /* full table: drops while all are fresh, evicts the oldest once it is old enough */
+    sta_track_init(&t, B_);
+    uint8_t m[6] = {0x02, 0, 0, 0, 0, 0};
+    for(int i = 0; i < (int)STA_TRACK_MAX; i++) {
+        m[5] = (uint8_t)i;
+        CHECK(hdr(&t, 0x08, 0x01, B_, m, B_, -50, 10000 + (uint32_t)i) == StaFrameStation);
+    }
+    m[5] = 200;
+    CHECK(hdr(&t, 0x08, 0x01, B_, m, B_, -50, 20000) == StaFrameDropped);
+    CHECK(t.full_drops == 1 && t.count == STA_TRACK_MAX);
+    CHECK(hdr(&t, 0x08, 0x01, B_, m, B_, -50, 10000 + STA_TRACK_EVICT_MS) == StaFrameStation);
+    CHECK(t.count == STA_TRACK_MAX && t.e[0].mac[5] == 200 && t.e[0].frames == 1);
+
+    /* output line round trip into the FAP parser */
+    sta_track_init(&t, B_);
+    hdr(&t, 0x08, 0x01, B_, S1, B_, -61, 5000);
+    hdr(&t, 0x88, 0x02, S2, B_, B_, -40, 5200);
+    char line[FW_OUT_LINE_MAX];
+    CHECK(fw_fmt_sta(line, sizeof(line), &t.e[0], 6000) > 0);
+    CHECK_STR(line, "STA2:02:53:49:4D:00:01|D|D|-61|1000|1|1000|1000\n");
+    CHECK(fw_fmt_sta(line, sizeof(line), &t.e[1], 6000) > 0);
+    CHECK_STR(line, "STA2:3C:22:FB:00:00:02|R|R|-|-|1|800|800\n");
+    line[strlen(line) - 1] = '\0';
+    WrfLine l;
+    CHECK(wrf_parse_line(line, &l) == WrfLineSta && l.u.sta.rssi == WRF_RSSI_INVALID);
+    CHECK(fw_fmt_sta_status(line, sizeof(line), &t, 149, 3000) > 0);
+    CHECK_STR(line, "STAS:AA:BB:CC:DD:EE:03|149|2|2|2|0|3000\n");
+    line[strlen(line) - 1] = '\0';
+    CHECK(wrf_parse_line(line, &l) == WrfLineStaStatus && l.u.sta_status.stations == 2);
+    CHECK(fw_fmt_sta(line, 20, &t.e[0], 6000) == 0);
+}
+
+static void test_sta_commands(void) {
+    FwCommand c = fw_parse_command("STA_START AA:BB:CC:DD:EE:03 149");
+    CHECK(c.type == FwCmdStaStart && c.channel == 149 && c.bssid[5] == 3);
+    CHECK(fw_parse_command("STA_START FF:FF:FF:FF:FF:FF 6").type == FwCmdBadArgs); /* group address */
+    CHECK(fw_parse_command("STA_START AA:BB:CC:DD:EE:03").type == FwCmdBadArgs);
+    CHECK(fw_parse_command("STA_START AA:BB:CC:DD:EE:03 197").type == FwCmdBadArgs);
+    CHECK(fw_parse_command("STA_STOP").type == FwCmdStaStop);
+    CHECK(fw_parse_command("STA_STOP x").type == FwCmdBadArgs);
+    CHECK(fw_parse_command("STASCAN AABBCCDDEE03 149 8").type == FwCmdUnknown); /* original command: not ours */
+
+    static FwApp a;
+    mock_radio_reset();
+    mock_radio_add("A", 3, 149, -50, 4194308, 1);
+    g_mock.polls_until_done = 5;
+    g_out_n = 0;
+    fw_app_init(&a, capture, NULL);
+    feed(&a, "HELLO\n", 0);
+    CHECK(strstr(g_out[0], "feat=listap,rssi_track,sta_scan") != NULL);
+    feed(&a, "CAPS\n", 0);
+    CHECK_STR(g_out[1], "CAPS:listap,rssi_track,sta_scan\n");
+
+    /* start, status every second, only changed stations are repeated */
+    g_out_n = 0;
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 1000);
+    CHECK(a.state == FwStateStations && g_mock.sta_on && g_mock.sta_channel == 149);
+    fw_app_poll(&a, 1500);
+    CHECK(g_out_n == 0);
+    uint8_t h[24];
+    mock_build_hdr(h, 0x08, 0x01, B_, S1, B_);
+    mock_radio_frame(h, sizeof(h), -55, 1600);
+    fw_app_poll(&a, 2000);
+    CHECK(g_out_n == 2);
+    CHECK(strncmp(g_out[0], "STAS:AA:BB:CC:DD:EE:03|149|1|", 29) == 0);
+    CHECK(strncmp(g_out[1], "STA2:02:53:49:4D:00:01|D|D|-55|400|1|400|400", 44) == 0);
+    fw_app_poll(&a, 3000); /* nothing new: status only */
+    CHECK(g_out_n == 3 && strncmp(g_out[2], "STAS:", 5) == 0);
+
+    /* LISTAP during the station scan: busy; STA_START again restarts cleanly */
+    feed(&a, "LISTAP\n", 3100);
+    CHECK_STR(g_out[3], "ERR:LISTAP:busy\n");
+    feed(&a, "STA_START AA:BB:CC:DD:EE:04 6\n", 3200);
+    CHECK_STR(g_out[4], "STAS:END\n");
+    CHECK(a.state == FwStateStations && g_mock.sta_channel == 6 && g_mock.sta.count == 0);
+
+    /* RSSI_START leaves the station mode */
+    feed(&a, "RSSI_START AA:BB:CC:DD:EE:03 149\n", 3300);
+    CHECK_STR(g_out[5], "STAS:END\n");
+    CHECK(a.state == FwStateTracking && !g_mock.sta_on && g_mock.tracking);
+    feed(&a, "RSSI_STOP\n", 3400);
+
+    /* STA_STOP */
+    g_out_n = 0;
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 4000);
+    feed(&a, "STA_STOP\n", 4100);
+    CHECK_STR(g_out[0], "STAS:END\n");
+    CHECK(a.state == FwStateIdle && !g_mock.sta_on);
+    feed(&a, "STA_STOP\n", 4200); /* idempotent, silent */
+    CHECK(g_out_n == 1);
+
+    /* radio refuses */
+    g_mock.fail_sta = true;
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 5000);
+    CHECK_STR(g_out[1], "ERR:STA_START:radio\n");
+    CHECK(a.state == FwStateIdle);
+    g_mock.fail_sta = false;
+
+    /* busy while a sweep runs */
+    feed(&a, "LISTAP\n", 6000);
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 6000);
+    CHECK_STR(g_out[2], "ERR:STA_START:busy\n");
+    for(uint32_t t = 6100; t < 7000; t += 100) fw_app_poll(&a, t);
+    CHECK(a.state == FwStateIdle);
+
+    /* idle timeout: no command for 60 s ends the observation */
+    g_out_n = 0;
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 10000);
+    fw_app_poll(&a, 10000 + FW_RSSI_MAX_IDLE_MS - 1);
+    CHECK(a.state == FwStateStations);
+    fw_app_poll(&a, 10000 + FW_RSSI_MAX_IDLE_MS);
+    CHECK(a.state == FwStateIdle && !g_mock.sta_on);
+    CHECK_STR(g_out[g_out_n - 1], "STAS:END\n");
+
+    /* STOP ends it too */
+    feed(&a, "STA_START AA:BB:CC:DD:EE:03 149\n", 80000);
+    feed(&a, "STOP\n", 80100);
+    CHECK(a.state == FwStateIdle && !g_mock.sta_on);
+}
+
 /* ---------- integration: FAP session <-> firmware over an in-memory link ---------- */
 
 static FwApp g_fw;
@@ -433,6 +643,73 @@ static void test_integration(void) {
     CHECK(g_fw.state == FwStateIdle);
 }
 
+/* FAP station view <-> firmware station observation, synthetic frames from the mock radio */
+static void test_integration_stations(void) {
+    mock_radio_reset();
+    mock_radio_add("Home", 3, 36, -52, 4194308, 1);
+    g_mock.polls_until_done = 10;
+    g_now = 0;
+    fw_app_init(&g_fw, fw_to_fap, NULL);
+    SessionConfig cfg;
+    session_default_config(&cfg);
+    session_init(&g_s, &cfg, fap_to_fw, sample, NULL);
+    session_probe(&g_s, g_now);
+    CHECK(session_sta_available(&g_s));
+    session_start_scan(&g_s, g_now);
+    run_ms(2000);
+    CHECK(g_s.state == SessionApList && g_s.table.count == 1);
+
+    CHECK(session_sta_start(&g_s, 0, g_now) == StaStartOk);
+    CHECK(g_fw.state == FwStateStations && g_mock.sta_channel == 36);
+    run_ms(1500);
+    CHECK(g_s.sta_run == StaRunActive && g_s.sta.count == 0); /* empty, but alive */
+
+    const uint8_t* B = g_mock.aps[0].bssid;
+    uint8_t h[24];
+    for(int i = 0; i < 5; i++) {
+        mock_build_hdr(h, 0x08, 0x01, B, S1, B);
+        mock_radio_frame(h, sizeof(h), (int8_t)(-60 + i), g_now);
+        mock_build_hdr(h, 0x88, 0x02, S2, B, B);
+        mock_radio_frame(h, sizeof(h), -40, g_now);
+        run_ms(200);
+    }
+    run_ms(1000);
+    CHECK(g_s.sta.count == 2);
+    int i1 = sta_table_find(&g_s.sta, S1), i2 = sta_table_find(&g_s.sta, S2);
+    CHECK(i1 == 0 && i2 == 1); /* first-seen order */
+    CHECK(sta_assess(&g_s.sta.e[i1]) == StaAssocLikely && g_s.sta.e[i1].rssi == -56);
+    CHECK(sta_rssi_fresh(&g_s.sta.e[i1], g_now));
+    CHECK(g_s.sta.e[i2].rssi == WRF_RSSI_INVALID); /* only received: no station RSSI */
+    CHECK(g_s.sta.e[i1].frames == 5);
+    CHECK(g_s.sta_status.stations == 2 && g_s.sta_status.channel == 36);
+
+    /* keep-alive keeps it running past the firmware idle limit */
+    run_ms(FW_RSSI_MAX_IDLE_MS + 5000);
+    CHECK(g_fw.state == FwStateStations && g_s.sta_run == StaRunActive);
+    CHECK(!sta_rssi_fresh(&g_s.sta.e[i1], g_now)); /* no new frames: RSSI is old now */
+
+    /* board unplugged (no more lines): FAP notices */
+    FwApp saved = g_fw;
+    g_fw.emit = NULL;
+    run_ms(cfg.sta_timeout_ms + 200);
+    CHECK(g_s.sta_run == StaRunNoResponse);
+    g_fw = saved;
+    run_ms(1500);
+    CHECK(g_s.sta_run == StaRunActive);
+
+    session_sta_stop(&g_s, g_now);
+    CHECK(g_fw.state == FwStateIdle && !g_mock.sta_on);
+    CHECK(g_s.state == SessionApList && g_s.sta.count == 2);
+
+    /* regression: RSSI tracking afterwards */
+    g_mock.next_rssi = -49;
+    CHECK(session_track(&g_s, 0, g_now));
+    run_ms(1500);
+    CHECK(g_s.mode == TrackModeFast && g_last_raw == -49);
+    session_stop(&g_s, g_now);
+    CHECK(g_fw.state == FwStateIdle);
+}
+
 int main(void) {
     test_line_buf();
     test_commands();
@@ -440,6 +717,9 @@ int main(void) {
     test_state_machine();
     test_beacon();
     test_integration();
+    test_sta_track();
+    test_sta_commands();
+    test_integration_stations();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

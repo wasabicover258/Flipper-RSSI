@@ -1,7 +1,8 @@
 # Hardware-Testplan
 
 Nur in eigenen oder ausdrücklich erlaubten Umgebungen testen. Die neue FAP sendet nur
-`HELLO`, `LISTAP`, `STOP` (bzw. `RSSI_START`/`RSSI_STOP`/`PING` bei eigener Firmware) – alles passiv.
+`HELLO`, `LISTAP`, `STOP` (bzw. `RSSI_START`/`RSSI_STOP`/`STA_START`/`STA_STOP`/`PING` bei eigener Firmware) – alles passiv.
+Übersicht, was schon wie getestet ist: `TESTMATRIX.md`.
 
 ## 1. Ausgangszustand dokumentieren (vor jeder Installation)
 
@@ -49,5 +50,27 @@ Nur in eigenen oder ausdrücklich erlaubten Umgebungen testen. Die neue FAP send
 - [ ] Suche liefert ~2 Werte/s; Back sendet `RSSI_STOP`, Board antwortet `RSSI:END`
 - [ ] App ohne Back beenden (z. B. Flipper neu starten) → Board beendet Stream nach ≤ 60 s selbst
 - [ ] unbekannte Firmwareversion (z. B. `proto=3`) → App bleibt bedienbar
+
+## 5. Stationsübersicht und neue Oberfläche (Firmware 0.2.0, FAP 0.2.0)
+
+Vorher: eigenes Handy mit dem eigenen WLAN verbinden und ein Video laufen lassen (erzeugt Datenverkehr).
+
+| # | Testfall | Erwartung |
+|---|---|---|
+| 5.1 | Board-Info | `Stationsscan: verfuegbar` |
+| 5.2 | Netze → eigenes Netz → OK | AP-Details: BSSID, Kanal, Schutz, „Stationen: nicht gesucht“ |
+| 5.3 | Rechts (Stationen) | „startet, Kanal n“, nach ≤ 2 s „Kanal n \| 1s \| … Fr.“ |
+| 5.4 | Handy surft | Handy-MAC (meist „zufällig“) erscheint als „wahrsch. zugeordnet“ (gefüllter Punkt), RSSI-Wert, „0s“ |
+| 5.5 | Handy näher/weiter weg | RSSI der Handy-Zeile ändert sich |
+| 5.6 | Handy-WLAN ausschalten | ggf. „Abmeldung gesehen“ (Kreuz); RSSI nach 10 s `--`; Eintrag verschwindet nach 5 min |
+| 5.7 | Handy-WLAN wieder an | „Anmeldung gesehen“ (halber Punkt), dann „wahrsch. zugeordnet“ |
+| 5.8 | OK auf Station, Hoch/Runter | 10 Detailzeilen, „Verbindung: unbekannt (passiv)“; OK = Legende |
+| 5.9 | Links/Rechts in der Liste | Filter „nur zugeordnet“ ↔ alle, Auswahl bleibt auf derselben MAC |
+| 5.10 | Board während Stationsübersicht abziehen | nach ≤ 4 s „KEINE ANTWORT“, Zurück funktioniert |
+| 5.11 | Zurück aus Stationen | Board meldet `STAS:END` (Debug-Rohzeilen), danach RSSI-Suche weiter möglich |
+| 5.12 | 2,4-GHz- und 5-GHz-Netz je einmal | notieren, ob Stationen mit `D` (Uplink) erscheinen oder nur mit `R` |
+| 5.13 | FAP 0.2.0 mit Original-Firmware | AP-Details „FW 0.2 nötig“, Rechts zeigt keinen Stationsmodus; Scan und Suche wie 0.1.0 |
+| 5.14 | Regression: RSSI-Suche auf eigenen Router | wie 4.x: ~2 Werte/s, Trend/Peak, Zurück sendet `RSSI_STOP` |
+| 5.15 | Lesbarkeit | alle Ansichten ohne abgeschnittene Zeichen; lange SSIDs enden mit `..` |
 
 Ergebnisse mit Datum, Firmwareständen und Auffälligkeiten in `CHANGELOG.md` unter „Hardwaretests“ eintragen.

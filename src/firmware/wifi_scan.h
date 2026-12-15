@@ -1,10 +1,10 @@
 /*
  * WRF firmware – radio backend interface.
  *
- * Only RECEIVE operations: passive scan and RSSI of a known BSSID.
+ * Only RECEIVE operations: passive scan, RSSI of a known BSSID, passive station observation.
  * Implementations:
- *   tests/wifi_scan_mock.c   host mock (used by the unit tests)
- *   wifi_scan_ameba.c        BLOCKED – see docs/FIRMWARE.md (needs a verified AmebaD SDK API)
+ *   tests/wifi_scan_mock.c   host mock (synthetic data, used by the unit tests and the simulator)
+ *   wifi_scan_ameba.cpp      RTL8720DN / AmebaD Arduino package 3.1.7
  *
  * SPDX-License-Identifier: MIT
  */
@@ -12,6 +12,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "sta_track.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +47,12 @@ bool wifi_rssi_start(const uint8_t bssid[6], uint16_t channel);
 /* Latest RSSI since the previous call. Returns false if no frame was received. */
 bool wifi_rssi_read(int16_t* rssi);
 void wifi_rssi_stop(void);
+
+/* Passive station observation for one BSSID on one channel (receive only, headers only). */
+bool wifi_sta_start(const uint8_t bssid[6], uint16_t channel);
+/* Copy the live table into *out (expires old entries, clears the dirty flags in the live table). */
+bool wifi_sta_snapshot(StaTrack* out, uint32_t now_ms);
+void wifi_sta_stop(void);
 
 /* Switch the radio on (receive only). Optional: start/rssi_start do it lazily otherwise. */
 bool wifi_backend_init(void);

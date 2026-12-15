@@ -1,18 +1,22 @@
 /*
  * WiFi RSSI Finder – Flipper Zero app for the 5Ghost (BW16 / RTL8720DN) board.
  *
- * Passive AP overview (2.4 + 5 GHz), channel map and an RSSI based search aid for
- * ONE user selected BSSID. RSSI shows a relative trend only, never a distance.
+ * Passive AP overview (2.4 + 5 GHz), channel map, an RSSI based search aid for ONE user
+ * selected BSSID and a passive station overview for one AP (own firmware only).
+ * RSSI shows a relative trend only, never a distance; a passive observation never proves
+ * that a device is connected.
  *
  * Talks to the board over the GPIO USART. The original 5Ghost app is not modified;
  * this app has its own appid and data directory.
+ *
+ * Layout: views.c draws every screen (docs/UI.md); this file holds the app glue, input
+ * handling and the UART/session wiring. Drawing never sends anything.
  *
  * SPDX-License-Identifier: MIT
  */
 #include <furi.h>
 #include <gui/gui.h>
 #include <gui/view_dispatcher.h>
-#include <gui/modules/submenu.h>
 #include <gui/modules/text_box.h>
 #include <gui/modules/variable_item_list.h>
 #include <stdio.h>
@@ -24,38 +28,33 @@
 #include "session.h"
 #include "storage.h"
 #include "uart_client.h"
+#include "views.h"
 
-#define APP_VERSION   "0.1.0"
-#define TICK_MS       100u
-#define DBG_LINES     8u
-#define DBG_LINE_LEN  64u
-#define PENDING_MAX   16u
-#define LIST_ROWS     4
+#define TICK_MS      100u
+#define DBG_LINES    8u
+#define DBG_LINE_LEN 64u
+#define PENDING_MAX  16u
 
 typedef enum {
     ViewMenu = 0,
     ViewScan,
     ViewList,
+    ViewDetail,
     ViewTrack,
+    ViewStations,
+    ViewStaDetail,
     ViewChan,
     ViewInfo,
     ViewSettings,
     ViewAbout,
+    ViewCount,
 } ViewId;
-
-typedef enum {
-    MenuScan = 0,
-    MenuList,
-    MenuChan,
-    MenuInfo,
-    MenuSettings,
-    MenuAbout,
-} MenuItem;
 
 typedef struct App App;
 
 typedef struct {
     App* app;
+    ViewId id;
 } ViewCtx;
 
 typedef struct {
@@ -68,33 +67,20 @@ typedef struct {
 struct App {
     Gui* gui;
     ViewDispatcher* vd;
-    Submenu* menu;
-    View* v_scan;
-    View* v_list;
-    View* v_track;
-    View* v_chan;
+    View* views[ViewCount]; /* own canvas views; NULL for the system modules */
     TextBox* info;
     FuriString* info_text;
     VariableItemList* settings_list;
     TextBox* about;
 
-    FuriMutex* mutex; /* guards session, debug ring and pending samples */
+    FuriMutex* mutex; /* guards session, UI state, debug ring and pending samples */
     Session* session;
     UartClient* uart;
     WrfSettings cfg;
     WrfCsv* csv;
-    bool uart_unavailable;
 
     ViewId current;
-    uint16_t list_sel;
-    uint16_t list_top;
-    ApSort sort;
-    bool chan_5g;
-    bool track_graph;
-    uint32_t scan_started;
-
-    char target_ssid[WRF_SSID_BUF];
-    uint8_t target_bssid[6];
+    UiState ui;
 
     char dbg[DBG_LINES][DBG_LINE_LEN];
     uint8_t dbg_head;
@@ -151,10 +137,48 @@ static void apply_settings(App* app) {
     session_set_filter(s, app->cfg.filter_window, (RssiMode)app->cfg.filter_mode);
 }
 
-/* ---------------- helpers ---------------- */
+/* ---------------- drawing ---------------- */
 
-static void redraw(View* v) {
-    with_view_model(v, ViewCtx * m, { UNUSED(m); }, true);
+typedef void (*ViewDraw)(Canvas*, const UiCtx*);
+
+static ViewDraw draw_fn(ViewId id) {
+    switch(id) {
+    case ViewMenu:
+        return view_menu;
+    case ViewScan:
+        return view_scan;
+    case ViewList:
+        return view_ap_list;
+    case ViewDetail:
+        return view_ap_detail;
+    case ViewTrack:
+        return view_track;
+    case ViewStations:
+        return view_stations;
+    case ViewStaDetail:
+        return view_sta_detail;
+    case ViewChan:
+        return view_channels;
+    default:
+        return NULL;
+    }
+}
+
+static void draw_cb(Canvas* c, void* model) {
+    ViewCtx* m = model;
+    App* app = m->app;
+    ViewDraw fn = draw_fn(m->id);
+    if(!fn) return;
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    UiCtx x = {app->session, &app->ui, now_ms()};
+    canvas_clear(c);
+    fn(c, &x);
+    view_dialog(c, &x);
+    furi_mutex_release(app->mutex);
+}
+
+static void redraw(App* app, ViewId id) {
+    if(app->views[id]) with_view_model(app->views[id], ViewCtx * m, { UNUSED(m); }, true);
 }
 
 static void show(App* app, ViewId id) {
@@ -162,359 +186,21 @@ static void show(App* app, ViewId id) {
     view_dispatcher_switch_to_view(app->vd, id);
 }
 
-static void draw_header(Canvas* c, const char* title, const char* right) {
-    canvas_set_font(c, FontPrimary);
-    canvas_draw_str(c, 2, 10, title);
-    if(right) {
-        canvas_set_font(c, FontSecondary);
-        canvas_draw_str_aligned(c, 126, 10, AlignRight, AlignBottom, right);
-    }
-    canvas_draw_line(c, 0, 12, 127, 12);
-    canvas_set_font(c, FontSecondary);
+static void dialog(App* app, const char* title, const char* l1, const char* l2, const char* l3) {
+    app->ui.dlg_title = title;
+    app->ui.dlg_l1 = l1;
+    app->ui.dlg_l2 = l2;
+    app->ui.dlg_l3 = l3;
 }
 
-static void fmt_ssid(const WrfAp* ap, char* out, size_t size, size_t max_chars) {
-    const char* name = ap->hidden || !ap->ssid[0] ? "<versteckt>" : ap->ssid;
-    size_t n = strlen(name);
-    if(n > max_chars && max_chars > 2) {
-        snprintf(out, size, "%.*s..", (int)(max_chars - 2), name);
-    } else {
-        snprintf(out, size, "%s", name);
-    }
-}
-
-static void draw_no_uart(Canvas* c) {
-    canvas_draw_str(c, 2, 26, "USART belegt / nicht frei.");
-    canvas_draw_str(c, 2, 38, "Andere GPIO-App beenden,");
-    canvas_draw_str(c, 2, 50, "dann diese App neu starten.");
-}
-
-/* ---------------- scan view ---------------- */
-
-static void scan_draw(Canvas* c, void* model) {
-    App* app = ((ViewCtx*)model)->app;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    Session* s = app->session;
-    draw_header(c, "Passiver Scan", "2.4+5G");
-    if(app->uart_unavailable) {
-        draw_no_uart(c);
-    } else if(s->state == SessionError) {
-        canvas_draw_str(c, 2, 26, "Fehler:");
-        canvas_draw_str(c, 2, 38, s->error);
-        canvas_draw_str(c, 2, 60, "OK: erneut  Back: Menue");
-    } else {
-        char buf[40];
-        uint32_t el = (now_ms() - app->scan_started) / 1000u;
-        snprintf(buf, sizeof(buf), "Laeuft... %lus (ca. 11s)", (unsigned long)el);
-        canvas_draw_str(c, 2, 26, buf);
-        snprintf(buf, sizeof(buf), "Empfangene APs: %u", s->scan_aps);
-        canvas_draw_str(c, 2, 38, buf);
-        if(s->have_ident) {
-            snprintf(buf, sizeof(buf), "Board: %s %s", s->ident.brand, s->ident.fw);
-        } else {
-            snprintf(buf, sizeof(buf), "Board: keine Kennung");
-        }
-        canvas_draw_str(c, 2, 50, buf);
-        canvas_draw_str(c, 2, 62, "Back: Abbruch");
-    }
-    furi_mutex_release(app->mutex);
-}
-
-static void start_scan(App* app) {
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    if(app->session->state == SessionError) session_stop(app->session, now_ms());
-    session_start_scan(app->session, now_ms());
-    app->scan_started = now_ms();
-    furi_mutex_release(app->mutex);
-    show(app, ViewScan);
-}
-
-static bool scan_input(InputEvent* e, void* ctx) {
-    App* app = ctx;
-    if(e->type != InputTypeShort) return false;
-    if(e->key == InputKeyBack) {
-        furi_mutex_acquire(app->mutex, FuriWaitForever);
-        session_stop(app->session, now_ms());
-        furi_mutex_release(app->mutex);
-        show(app, ViewMenu);
-        return true;
-    }
-    if(e->key == InputKeyOk && !app->uart_unavailable) {
-        start_scan(app);
-        return true;
-    }
-    return false;
-}
-
-/* ---------------- AP list ---------------- */
-
-static const char* sort_name(ApSort s) {
-    switch(s) {
-    case ApSortSsid:
-        return "SSID";
-    case ApSortChannel:
-        return "Kanal";
-    default:
-        return "RSSI";
-    }
-}
-
-static void list_draw(Canvas* c, void* model) {
-    App* app = ((ViewCtx*)model)->app;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    ApTable* t = &app->session->table;
-    char hdr[24];
-    snprintf(hdr, sizeof(hdr), "%u | %s", t->count, sort_name(app->sort));
-    draw_header(c, "APs", hdr);
-    if(t->count == 0) {
-        canvas_draw_str(c, 2, 28, "Keine APs. OK: Scan starten");
-        furi_mutex_release(app->mutex);
-        return;
-    }
-    if(app->list_sel >= t->count) app->list_sel = t->count - 1;
-    if(app->list_sel < app->list_top) app->list_top = app->list_sel;
-    if(app->list_sel >= app->list_top + LIST_ROWS) app->list_top = app->list_sel - LIST_ROWS + 1;
-
-    for(int r = 0; r < LIST_ROWS; r++) {
-        uint16_t i = app->list_top + r;
-        if(i >= t->count) break;
-        const WrfAp* ap = &t->e[i].ap;
-        int y = 22 + r * 10;
-        bool sel = (i == app->list_sel);
-        if(sel) {
-            canvas_draw_box(c, 0, y - 8, 128, 10);
-            canvas_set_color(c, ColorWhite);
-        }
-        char name[24], right[16];
-        fmt_ssid(ap, name, sizeof(name), 13);
-        canvas_draw_str(c, 2, y, name);
-        if(ap->rssi == WRF_RSSI_INVALID) {
-            snprintf(right, sizeof(right), "%s%u ?", wrf_channel_is_5ghz(ap->channel) ? "5G" : "2G", ap->channel);
-        } else {
-            snprintf(
-                right, sizeof(right), "%s%u %d", wrf_channel_is_5ghz(ap->channel) ? "5G" : "2G", ap->channel, ap->rssi);
-        }
-        canvas_draw_str_aligned(c, 126, y, AlignRight, AlignBottom, right);
-        canvas_set_color(c, ColorBlack);
-    }
-    /* footer: BSSID + security of the selection (SSID alone is not unique) */
-    const WrfAp* ap = &t->e[app->list_sel].ap;
-    char mac[18], foot[40];
-    wrf_format_mac(ap->bssid, mac);
-    const char* pmf = ap->pmf >= 2 ? " PMF!" : (ap->pmf == 1 ? " PMF" : "");
-    snprintf(foot, sizeof(foot), "%s %s%s", mac, wrf_security_label(ap->security), pmf);
-    canvas_draw_line(c, 0, 53, 127, 53);
-    canvas_draw_str(c, 1, 62, foot);
-    if(app->session->state == SessionStopping) canvas_draw_str_aligned(c, 126, 10, AlignRight, AlignBottom, "warte..");
-    furi_mutex_release(app->mutex);
-}
-
-static void open_list(App* app) {
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    ap_table_sort(&app->session->table, app->sort);
-    furi_mutex_release(app->mutex);
-    show(app, ViewList);
-}
-
-static bool list_input(InputEvent* e, void* ctx) {
-    App* app = ctx;
-    if(e->type != InputTypeShort && e->type != InputTypeRepeat) return false;
-    bool consumed = true;
-    bool start_tracking = false;
-    bool rescan = false;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    ApTable* t = &app->session->table;
-    switch(e->key) {
-    case InputKeyUp:
-        if(t->count) app->list_sel = app->list_sel ? app->list_sel - 1 : t->count - 1;
-        break;
-    case InputKeyDown:
-        if(t->count) app->list_sel = (uint16_t)((app->list_sel + 1) % t->count);
-        break;
-    case InputKeyLeft:
-    case InputKeyRight:
-        if(e->type == InputTypeShort) {
-            app->sort = (ApSort)((app->sort + (e->key == InputKeyRight ? 1 : 2)) % 3);
-            ap_table_sort(t, app->sort);
-            app->list_sel = 0;
-            app->list_top = 0;
-        }
-        break;
-    case InputKeyOk:
-        if(e->type != InputTypeShort) break;
-        if(t->count == 0) {
-            rescan = true;
-        } else if(app->session->state != SessionStopping && app->list_sel < t->count) {
-            const WrfAp* ap = &t->e[app->list_sel].ap;
-            memcpy(app->target_bssid, ap->bssid, 6);
-            fmt_ssid(ap, app->target_ssid, sizeof(app->target_ssid), 32);
-            if(session_track(app->session, app->list_sel, now_ms())) start_tracking = true;
-        }
-        break;
-    case InputKeyBack:
-        if(e->type != InputTypeShort) break;
-        furi_mutex_release(app->mutex);
-        show(app, ViewMenu);
-        return true;
-    default:
-        consumed = false;
-        break;
-    }
-    furi_mutex_release(app->mutex);
-    if(rescan && !app->uart_unavailable) start_scan(app);
-    if(start_tracking) {
-        if(app->cfg.csv_log && !app->csv) app->csv = wrf_csv_open(app->target_ssid, app->target_bssid);
-        app->track_graph = false;
-        show(app, ViewTrack);
-    }
-    return consumed;
-}
-
-/* ---------------- tracking view ---------------- */
-
-static void draw_trend(Canvas* c, int x, int y, RssiTrend tr) {
-    switch(tr) {
-    case RssiTrendUp:
-        canvas_draw_triangle(c, x, y, 11, 7, CanvasDirectionBottomToTop);
-        break;
-    case RssiTrendDown:
-        canvas_draw_triangle(c, x, y, 11, 7, CanvasDirectionTopToBottom);
-        break;
-    case RssiTrendFlat:
-        canvas_draw_box(c, x - 5, y - 1, 11, 3);
-        break;
-    default:
-        canvas_draw_str_aligned(c, x, y + 4, AlignCenter, AlignBottom, "?");
-        break;
-    }
-}
-
-static void track_draw_main(Canvas* c, App* app) {
-    Session* s = app->session;
-    RssiFilter* f = &s->filter;
-    char buf[48], mac[18];
-
-    canvas_set_font(c, FontPrimary);
-    char name[24];
-    snprintf(name, sizeof(name), "%.20s", app->target_ssid);
-    canvas_draw_str(c, 2, 10, name);
-    canvas_set_font(c, FontSecondary);
-    wrf_format_mac(s->target, mac);
-    snprintf(buf, sizeof(buf), "%s ch%u", mac, s->target_channel);
-    canvas_draw_str(c, 2, 19, buf);
-    canvas_draw_line(c, 0, 21, 127, 21);
-
-    if(s->state == SessionError) {
-        canvas_draw_str(c, 2, 34, "Fehler:");
-        canvas_draw_str(c, 2, 44, s->error);
-        canvas_draw_str(c, 2, 62, "Back: zur Liste");
-        return;
-    }
-
-    /* smoothed value, big */
-    canvas_set_font(c, FontPrimary);
-    if(f->smoothed == RSSI_NONE) {
-        snprintf(buf, sizeof(buf), "--- dBm");
-    } else {
-        snprintf(buf, sizeof(buf), "%d dBm", f->smoothed);
-    }
-    canvas_draw_str(c, 2, 34, buf);
-    draw_trend(c, 70, 30, f->trend);
-
-    /* signal bars: display scale only */
-    uint8_t bars = rssi_bars(f->smoothed, 8);
-    for(uint8_t i = 0; i < 8; i++) {
-        int h = 2 + i * 2;
-        int x = 86 + i * 5;
-        if(i < bars) {
-            canvas_draw_box(c, x, 36 - h, 4, h);
-        } else {
-            canvas_draw_frame(c, x, 36 - h, 4, h);
-        }
-    }
-
-    canvas_set_font(c, FontSecondary);
-    char raw[8], peak[8];
-    if(f->last_raw == RSSI_NONE) snprintf(raw, sizeof(raw), "--");
-    else snprintf(raw, sizeof(raw), "%d", f->last_raw);
-    if(f->peak == RSSI_NONE) snprintf(peak, sizeof(peak), "--");
-    else snprintf(peak, sizeof(peak), "%d", f->peak);
-    snprintf(buf, sizeof(buf), "roh %s  Peak %s  %s%u", raw, peak, f->mode == RssiModeMean ? "Mw" : "Med", f->window);
-    canvas_draw_str(c, 2, 45, buf);
-
-    uint32_t age = rssi_filter_age_ms(f, now_ms());
-    const char* mode = s->mode == TrackModeFast ? "Fast" : (s->sweep_in_flight ? "Sweep.." : "Pause");
-    if(age == UINT32_MAX) {
-        snprintf(buf, sizeof(buf), "keine Messung  [%s]", mode);
-    } else {
-        snprintf(buf, sizeof(buf), "vor %lus  n=%lu miss=%lu [%s]", (unsigned long)(age / 1000u),
-                 (unsigned long)f->total_samples, (unsigned long)f->missed_samples, mode);
-    }
-    canvas_draw_str(c, 2, 54, buf);
-    canvas_draw_str(c, 2, 63, "Trend - keine Distanz!");
-    if(app->csv) canvas_draw_str_aligned(c, 126, 63, AlignRight, AlignBottom, "CSV");
-}
-
-static void track_draw_graph(Canvas* c, App* app) {
-    RssiFilter* f = &app->session->filter;
-    const int x0 = 18, y_top = 2, h = 50;
-    const int lo = -100, hi = -30;
-    canvas_set_font(c, FontSecondary);
-    canvas_draw_str(c, 0, 8, "-30");
-    canvas_draw_str(c, 0, y_top + h, "-100");
-    canvas_draw_frame(c, x0 - 1, y_top, 128 - x0 + 1, h + 1);
-    uint16_t n = f->hist_count;
-    uint16_t start = n > 108 ? n - 108 : 0;
-    int prev_x = -1, prev_y = -1;
-    for(uint16_t i = start; i < n; i++) {
-        RssiSample smp;
-        int16_t sm;
-        rssi_filter_history_at(f, i, &smp, &sm);
-        int x = x0 + (i - start);
-        if(smp.raw == RSSI_NONE) {
-            canvas_draw_dot(c, x, y_top + h - 1); /* miss marker on the baseline */
-            prev_x = -1;
-            continue;
-        }
-        int v = sm == RSSI_NONE ? smp.raw : sm;
-        if(v < lo) v = lo;
-        if(v > hi) v = hi;
-        int y = y_top + h - 1 - (v - lo) * (h - 2) / (hi - lo);
-        if(prev_x >= 0) canvas_draw_line(c, prev_x, prev_y, x, y);
-        else canvas_draw_dot(c, x, y);
-        prev_x = x;
-        prev_y = y;
-    }
-    if(f->peak != RSSI_NONE) {
-        int v = f->peak < lo ? lo : (f->peak > hi ? hi : f->peak);
-        int y = y_top + h - 1 - (v - lo) * (h - 2) / (hi - lo);
-        for(int x = x0; x < 127; x += 4) canvas_draw_dot(c, x, y);
-    }
-    char buf[40];
-    if(f->smoothed == RSSI_NONE) {
-        snprintf(buf, sizeof(buf), "Verlauf  (. = nicht gesehen)");
-    } else {
-        snprintf(buf, sizeof(buf), "Verlauf %d dBm  - - Peak", f->smoothed);
-    }
-    canvas_draw_str(c, 0, 63, buf);
-}
-
-static void track_draw(Canvas* c, void* model) {
-    App* app = ((ViewCtx*)model)->app;
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    if(app->track_graph) {
-        track_draw_graph(c, app);
-    } else {
-        track_draw_main(c, app);
-    }
-    furi_mutex_release(app->mutex);
-}
+/* ---------------- actions ---------------- */
 
 static void close_csv(App* app) {
     if(app->csv) {
         wrf_csv_close(app->csv);
         app->csv = NULL;
     }
+    app->ui.csv_active = false;
 }
 
 static void flush_pending(App* app) {
@@ -530,97 +216,20 @@ static void flush_pending(App* app) {
     app->pend_n = 0;
 }
 
-static bool track_input(InputEvent* e, void* ctx) {
-    App* app = ctx;
-    if(e->type != InputTypeShort) return false;
-    switch(e->key) {
-    case InputKeyBack:
-        furi_mutex_acquire(app->mutex, FuriWaitForever);
-        session_stop(app->session, now_ms());
-        flush_pending(app);
-        furi_mutex_release(app->mutex);
-        close_csv(app);
-        open_list(app);
-        return true;
-    case InputKeyOk:
-        furi_mutex_acquire(app->mutex, FuriWaitForever);
-        rssi_filter_reset_peak(&app->session->filter);
-        furi_mutex_release(app->mutex);
-        redraw(app->v_track);
-        return true;
-    case InputKeyUp:
-    case InputKeyDown:
-        app->track_graph = !app->track_graph;
-        redraw(app->v_track);
-        return true;
-    default:
-        return false;
-    }
-}
-
-/* ---------------- channel map ---------------- */
-
-static void chan_draw(Canvas* c, void* model) {
-    App* app = ((ViewCtx*)model)->app;
+static void start_scan(App* app) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
-    ChannelCount cc[32];
-    uint16_t n = ap_table_channel_map(&app->session->table, app->chan_5g, cc, 32);
-    draw_header(c, app->chan_5g ? "Kanaele 5 GHz" : "Kanaele 2.4 GHz", "<>");
-    const int base = 54, hmax = 36;
-    uint8_t maxc = 1;
-    for(uint16_t i = 0; i < n; i++)
-        if(cc[i].count > maxc) maxc = cc[i].count;
-
-    if(!app->chan_5g) {
-        /* fixed 1..13 axis */
-        for(int ch = 1; ch <= 13; ch++) {
-            int x = 4 + (ch - 1) * 9;
-            uint8_t cnt = 0;
-            for(uint16_t i = 0; i < n; i++)
-                if(cc[i].channel == ch) cnt = cc[i].count;
-            int h = cnt * hmax / maxc;
-            if(cnt) canvas_draw_box(c, x, base - h, 7, h);
-            char lbl[4];
-            snprintf(lbl, sizeof(lbl), "%d", ch);
-            canvas_draw_str_aligned(c, x + 3, 63, AlignCenter, AlignBottom, lbl);
-            if(cnt) {
-                snprintf(lbl, sizeof(lbl), "%u", cnt);
-                canvas_draw_str_aligned(c, x + 3, base - h - 1, AlignCenter, AlignBottom, lbl);
-            }
-        }
-    } else if(n == 0) {
-        canvas_draw_str(c, 2, 34, "Keine 5-GHz-APs im Scan.");
-    } else {
-        uint16_t shown = n > 12 ? 12 : n;
-        int w = 124 / shown;
-        for(uint16_t i = 0; i < shown; i++) {
-            int x = 2 + i * w;
-            int h = cc[i].count * hmax / maxc;
-            canvas_draw_box(c, x, base - h, w - 2, h);
-            char lbl[8];
-            snprintf(lbl, sizeof(lbl), "%u", cc[i].channel);
-            canvas_draw_str_aligned(c, x + (w - 2) / 2, 63, AlignCenter, AlignBottom, lbl);
-            snprintf(lbl, sizeof(lbl), "%u", cc[i].count);
-            canvas_draw_str_aligned(c, x + (w - 2) / 2, base - h - 1, AlignCenter, AlignBottom, lbl);
-        }
-        if(n > shown) canvas_draw_str_aligned(c, 126, 20, AlignRight, AlignBottom, "+mehr");
-    }
+    if(app->session->state == SessionError) session_stop(app->session, now_ms());
+    session_start_scan(app->session, now_ms());
+    app->ui.scan_started = now_ms();
     furi_mutex_release(app->mutex);
+    show(app, ViewScan);
 }
 
-static bool chan_input(InputEvent* e, void* ctx) {
-    App* app = ctx;
-    if(e->type != InputTypeShort) return false;
-    if(e->key == InputKeyLeft || e->key == InputKeyRight) {
-        app->chan_5g = !app->chan_5g;
-        redraw(app->v_chan);
-        return true;
-    }
-    if(e->key == InputKeyBack) {
-        show(app, ViewMenu);
-        return true;
-    }
-    return false;
+static void open_list(App* app) {
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    ap_table_sort(&app->session->table, app->ui.sort);
+    furi_mutex_release(app->mutex);
+    show(app, ViewList);
 }
 
 /* ---------------- info / debug ---------------- */
@@ -630,7 +239,7 @@ static void build_info(App* app) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     Session* ss = app->session;
     furi_string_printf(s, "WiFi RSSI Finder %s\n", APP_VERSION);
-    if(app->uart_unavailable) furi_string_cat_printf(s, "USART: NICHT verfuegbar\n");
+    if(app->ui.uart_unavailable) furi_string_cat_printf(s, "USART: NICHT verfuegbar\n");
     if(ss->have_ident) {
         furi_string_cat_printf(
             s,
@@ -657,6 +266,19 @@ static void build_info(App* app) {
         (unsigned long)uart_client_dropped_lines(app->uart),
         (unsigned long)uart_client_rx_overflows(app->uart),
         ss->last_fw_error[0] ? ss->last_fw_error : "-");
+    if(session_sta_available(ss)) {
+        static const char* const run[] = {"aktiv", "wartet", "keine Antwort", "beendet", "abgelehnt"};
+        furi_string_cat_printf(
+            s,
+            "Stationsscan: verfuegbar\nLetzter Lauf: %s, %u Stationen\nDefekte STA-Zeilen: %u\nTabelle voll: %lu (FW) %u (App)\n",
+            ss->sta_have_status || ss->sta_run != StaRunActive ? run[ss->sta_run] : "-",
+            ss->sta.count,
+            ss->sta_bad_lines,
+            (unsigned long)ss->sta_status.full_drops,
+            ss->sta.dropped);
+    } else {
+        furi_string_cat_printf(s, "Stationsscan: nicht verfuegbar (WRF-FW >= 0.2.0 noetig)\n");
+    }
     if(app->pend_dropped) furi_string_cat_printf(s, "CSV verworfen: %lu\n", (unsigned long)app->pend_dropped);
     if(app->cfg.debug) {
         furi_string_cat_printf(s, "--- letzte UART-Zeilen ---\n");
@@ -754,24 +376,25 @@ static void build_settings(App* app) {
     variable_item_set_current_value_text(it, ON_OFF[app->cfg.debug]);
 }
 
-/* ---------------- menu / navigation ---------------- */
+/* ---------------- input ---------------- */
 
-static const char ABOUT_TEXT[] =
-    "WiFi RSSI Finder " APP_VERSION "\n"
-    "Eigenstaendige App fuer das 5Ghost-Board (BW16). Nicht von PINGEQUA.\n\n"
-    "Funktion: passiver AP-Scan 2.4/5 GHz, Kanaluebersicht und Suchhilfe per RSSI "
-    "fuer EINE gewaehlte BSSID.\n\n"
-    "RSSI ist KEINE Distanz: Antennenlage, Koerper, Waende, Reflexionen und "
-    "Sendeleistung veraendern den Wert. Nur Trend und Peak beobachten.\n\n"
-    "Im Kompatibilitaetsmodus kommt ca. alle 11 s ein Messwert (ein LISTAP-Sweep).\n\n"
-    "Sendet nur HELLO, LISTAP, STOP (und RSSI_START/STOP bei eigener Firmware). "
-    "Keine Stoer-, Deauth- oder Capture-Funktionen.\n\n"
-    "Nur in eigenen oder ausdruecklich erlaubten Umgebungen verwenden.\n"
-    "Daten: /ext/apps_data/wifi_rssi_finder/";
+static bool is_press(const InputEvent* e) {
+    return e->type == InputTypeShort || e->type == InputTypeRepeat;
+}
 
-static void menu_cb(void* ctx, uint32_t index) {
-    App* app = ctx;
-    switch(index) {
+static void step(uint16_t* sel, uint16_t count, bool down) {
+    if(!count) return;
+    if(down) *sel = (uint16_t)((*sel + 1) % count);
+    else *sel = *sel ? (uint16_t)(*sel - 1) : (uint16_t)(count - 1);
+}
+
+static bool input_menu(App* app, const InputEvent* e) {
+    if(e->key == InputKeyUp || e->key == InputKeyDown) {
+        step(&app->ui.menu_sel, MenuCount, e->key == InputKeyDown);
+        return true;
+    }
+    if(e->key != InputKeyOk || e->type != InputTypeShort) return false;
+    switch(app->ui.menu_sel) {
     case MenuScan:
         start_scan(app);
         break;
@@ -789,13 +412,278 @@ static void menu_cb(void* ctx, uint32_t index) {
         build_settings(app);
         show(app, ViewSettings);
         break;
-    case MenuAbout:
+    default:
         show(app, ViewAbout);
+        break;
+    }
+    return true;
+}
+
+static bool input_scan(App* app, const InputEvent* e) {
+    if(e->type != InputTypeShort) return false;
+    if(e->key == InputKeyBack) {
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        session_stop(app->session, now_ms());
+        furi_mutex_release(app->mutex);
+        show(app, ViewMenu);
+        return true;
+    }
+    if(e->key == InputKeyOk && !app->ui.uart_unavailable) {
+        start_scan(app);
+        return true;
+    }
+    return false;
+}
+
+static bool input_list(App* app, const InputEvent* e) {
+    Session* s = app->session;
+    UiState* ui = &app->ui;
+    bool rescan = false, open_detail = false;
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    ApTable* t = &s->table;
+    switch(e->key) {
+    case InputKeyUp:
+    case InputKeyDown:
+        step(&ui->list_sel, t->count, e->key == InputKeyDown);
+        if(ui->list_sel < t->count) memcpy(ui->sel_bssid, t->e[ui->list_sel].ap.bssid, 6);
+        ui->sel_valid = t->count > 0;
+        break;
+    case InputKeyLeft:
+    case InputKeyRight:
+        if(e->type == InputTypeShort) {
+            ui->sort = (ApSort)((ui->sort + (e->key == InputKeyRight ? 1 : 2)) % 3);
+            ap_table_sort(t, ui->sort); /* the cursor stays on sel_bssid */
+        }
+        break;
+    case InputKeyOk:
+        if(e->type != InputTypeShort) break;
+        if(t->count == 0) rescan = true;
+        else if(ui->list_sel < t->count) {
+            memcpy(ui->detail_bssid, t->e[ui->list_sel].ap.bssid, 6);
+            open_detail = true;
+        }
         break;
     default:
         break;
     }
+    furi_mutex_release(app->mutex);
+    if(e->key == InputKeyBack) {
+        if(e->type != InputTypeShort) return false;
+        show(app, ViewMenu);
+        return true;
+    }
+    if(rescan && !ui->uart_unavailable) start_scan(app);
+    if(open_detail) show(app, ViewDetail);
+    return true;
 }
+
+static bool input_detail(App* app, const InputEvent* e) {
+    if(e->type != InputTypeShort) return false;
+    Session* s = app->session;
+    UiState* ui = &app->ui;
+    if(e->key == InputKeyBack) {
+        show(app, ViewList);
+        return true;
+    }
+    bool to_track = false, to_sta = false;
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    int i = ap_table_find(&s->table, ui->detail_bssid);
+    if(i >= 0 && e->key == InputKeyOk) {
+        if(s->state == SessionStopping) {
+            dialog(app, "Board beschaeftigt", "Ein Scan laeuft noch.", "Bitte kurz warten.", NULL);
+        } else if(session_track(s, (uint16_t)i, now_ms())) {
+            view_ssid(&s->table.e[i].ap, ui->target_ssid, sizeof(ui->target_ssid));
+            to_track = true;
+        }
+    } else if(i >= 0 && e->key == InputKeyRight) {
+        switch(session_sta_start(s, (uint16_t)i, now_ms())) {
+        case StaStartOk:
+            view_ssid(&s->table.e[i].ap, ui->sta_ssid, sizeof(ui->sta_ssid));
+            ui->sta_sel = 0;
+            ui->sta_top = 0;
+            ui->sta_sel_valid = false;
+            to_sta = true;
+            break;
+        case StaStartUnsupported:
+            dialog(app, "Nicht verfuegbar", "Stationsscan braucht die", "WRF-Firmware ab 0.2.0.", "Board-Info zeigt die Version.");
+            break;
+        case StaStartBusy:
+            dialog(app, "Board beschaeftigt", "Ein Scan laeuft noch.", "Bitte kurz warten.", NULL);
+            break;
+        default:
+            break;
+        }
+    }
+    furi_mutex_release(app->mutex);
+    if(to_track) {
+        if(app->cfg.csv_log && !app->csv) {
+            app->csv = wrf_csv_open(ui->target_ssid, ui->detail_bssid);
+            ui->csv_active = app->csv != NULL;
+        }
+        ui->track_graph = false;
+        show(app, ViewTrack);
+    } else if(to_sta) {
+        show(app, ViewStations);
+    }
+    return true;
+}
+
+static bool input_track(App* app, const InputEvent* e) {
+    if(e->type != InputTypeShort) return false;
+    switch(e->key) {
+    case InputKeyBack:
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        session_stop(app->session, now_ms());
+        flush_pending(app);
+        furi_mutex_release(app->mutex);
+        close_csv(app);
+        show(app, ViewDetail);
+        return true;
+    case InputKeyOk:
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        rssi_filter_reset_peak(&app->session->filter);
+        furi_mutex_release(app->mutex);
+        return true;
+    case InputKeyUp:
+    case InputKeyDown:
+        app->ui.track_graph = !app->ui.track_graph;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool input_stations(App* app, const InputEvent* e) {
+    UiState* ui = &app->ui;
+    if(e->key == InputKeyBack) {
+        if(e->type != InputTypeShort) return false;
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        session_sta_stop(app->session, now_ms());
+        furi_mutex_release(app->mutex);
+        show(app, ViewDetail);
+        return true;
+    }
+    bool open = false;
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    UiCtx x = {app->session, ui, now_ms()};
+    uint16_t vis = view_sta_visible(&x);
+    if(e->key == InputKeyUp || e->key == InputKeyDown) {
+        step(&ui->sta_sel, vis, e->key == InputKeyDown);
+        int i = view_sta_index(&x, ui->sta_sel);
+        if(i >= 0) {
+            memcpy(ui->sta_sel_mac, app->session->sta.e[i].mac, 6);
+            ui->sta_sel_valid = true;
+        }
+    } else if((e->key == InputKeyLeft || e->key == InputKeyRight) && e->type == InputTypeShort) {
+        ui->sta_only_likely = !ui->sta_only_likely;
+        ui->sta_top = 0;
+    } else if(e->key == InputKeyOk && e->type == InputTypeShort) {
+        int i = view_sta_index(&x, ui->sta_sel);
+        if(i >= 0) {
+            memcpy(ui->sta_detail_mac, app->session->sta.e[i].mac, 6);
+            ui->sta_detail_scroll = 0;
+            open = true;
+        }
+    }
+    furi_mutex_release(app->mutex);
+    if(open) show(app, ViewStaDetail);
+    return true;
+}
+
+static bool input_sta_detail(App* app, const InputEvent* e) {
+    UiState* ui = &app->ui;
+    if(e->key == InputKeyBack) {
+        if(e->type != InputTypeShort) return false;
+        show(app, ViewStations);
+        return true;
+    }
+    if(e->key == InputKeyUp && ui->sta_detail_scroll > 0) ui->sta_detail_scroll--;
+    else if(e->key == InputKeyDown && ui->sta_detail_scroll < STA_DETAIL_LINES - STA_DETAIL_VISIBLE)
+        ui->sta_detail_scroll++;
+    else if(e->key == InputKeyOk && e->type == InputTypeShort)
+        dialog(app, "Legende Belege", VIEW_LEGEND_1, VIEW_LEGEND_2, VIEW_LEGEND_3);
+    return true;
+}
+
+static bool input_chan(App* app, const InputEvent* e) {
+    if(e->type != InputTypeShort) return false;
+    if(e->key == InputKeyLeft || e->key == InputKeyRight) {
+        app->ui.chan_5g = !app->ui.chan_5g;
+        return true;
+    }
+    if(e->key == InputKeyBack) {
+        show(app, ViewMenu);
+        return true;
+    }
+    return false;
+}
+
+static bool input_cb(InputEvent* e, void* ctx) {
+    App* app = ctx;
+    if(!is_press(e)) return false;
+    /* an open dialog takes OK/Back first */
+    if(app->ui.dlg_title) {
+        if((e->key == InputKeyOk || e->key == InputKeyBack) && e->type == InputTypeShort) {
+            furi_mutex_acquire(app->mutex, FuriWaitForever);
+            app->ui.dlg_title = NULL;
+            furi_mutex_release(app->mutex);
+            redraw(app, app->current);
+        }
+        return true;
+    }
+    bool r;
+    switch(app->current) {
+    case ViewMenu:
+        r = input_menu(app, e);
+        break;
+    case ViewScan:
+        r = input_scan(app, e);
+        break;
+    case ViewList:
+        r = input_list(app, e);
+        break;
+    case ViewDetail:
+        r = input_detail(app, e);
+        break;
+    case ViewTrack:
+        r = input_track(app, e);
+        break;
+    case ViewStations:
+        r = input_stations(app, e);
+        break;
+    case ViewStaDetail:
+        r = input_sta_detail(app, e);
+        break;
+    case ViewChan:
+        r = input_chan(app, e);
+        break;
+    default:
+        r = false;
+        break;
+    }
+    redraw(app, app->current);
+    return r;
+}
+
+/* ---------------- app lifecycle ---------------- */
+
+static const char ABOUT_TEXT[] =
+    "WiFi RSSI Finder " APP_VERSION "\n"
+    "Eigenstaendige App fuer das 5Ghost-Board (BW16). Nicht von PINGEQUA.\n\n"
+    "Funktion: passiver AP-Scan 2.4/5 GHz, Kanaluebersicht, Suchhilfe per RSSI "
+    "fuer EINE gewaehlte BSSID und passive Stationsuebersicht fuer einen AP.\n\n"
+    "RSSI ist KEINE Distanz: Antennenlage, Koerper, Waende, Reflexionen und "
+    "Sendeleistung veraendern den Wert. Nur Trend und Peak beobachten.\n\n"
+    "Stationen: nur Header-Metadaten (Adressen, Frame-Typ) auf dem Kanal des AP. "
+    "'wahrsch. zugeordnet' heisst: Datenverkehr mit dieser BSSID gesehen. "
+    "Ob ein Geraet gerade verbunden ist, kann passiv nicht sicher erkannt werden. "
+    "Leise oder schlafende Geraete fehlen, MACs koennen zufaellig sein. "
+    "Braucht WRF-Firmware ab 0.2.0.\n\n"
+    "Im Kompatibilitaetsmodus kommt ca. alle 11 s ein Messwert (ein LISTAP-Sweep).\n\n"
+    "Sendet nur HELLO, LISTAP, STOP, PING (und RSSI_START/STOP, STA_START/STOP bei "
+    "eigener Firmware). Keine Stoer-, Deauth- oder Capture-Funktionen, keine Nutzdaten.\n\n"
+    "Nur in eigenen oder ausdruecklich erlaubten Umgebungen verwenden.\n"
+    "Daten: /ext/apps_data/wifi_rssi_finder/";
 
 static bool navigation_cb(void* ctx) {
     App* app = ctx;
@@ -823,34 +711,30 @@ static void tick_cb(void* ctx) {
     SessionState st = app->session->state;
     furi_mutex_release(app->mutex);
 
-    switch(app->current) {
-    case ViewScan:
-        if(st == SessionApList) {
-            app->list_sel = 0;
-            app->list_top = 0;
-            open_list(app);
-        } else {
-            redraw(app->v_scan);
-        }
-        break;
-    case ViewList:
-        redraw(app->v_list);
-        break;
-    case ViewTrack:
-        redraw(app->v_track);
-        break;
-    default:
-        break;
+    if(app->current == ViewScan && st == SessionApList) {
+        app->ui.list_sel = 0;
+        app->ui.list_top = 0;
+        app->ui.sel_valid = false; /* new scan: start at the strongest AP */
+        open_list(app);
+        return;
     }
+    redraw(app, app->current);
 }
 
-static View* make_view(App* app, ViewDrawCallback draw, ViewInputCallback input) {
+static View* make_view(App* app, ViewId id) {
     View* v = view_alloc();
     view_allocate_model(v, ViewModelTypeLockFree, sizeof(ViewCtx));
-    with_view_model(v, ViewCtx * m, { m->app = app; }, false);
+    with_view_model(
+        v,
+        ViewCtx * m,
+        {
+            m->app = app;
+            m->id = id;
+        },
+        false);
     view_set_context(v, app);
-    view_set_draw_callback(v, draw);
-    view_set_input_callback(v, input);
+    view_set_draw_callback(v, draw_cb);
+    view_set_input_callback(v, input_cb);
     return v;
 }
 
@@ -865,6 +749,7 @@ static App* app_alloc(void) {
     session_default_config(&sc);
     session_init(app->session, &sc, on_send, on_sample, app);
     apply_settings(app);
+    app->ui.sort = ApSortRssi;
 
     app->gui = furi_record_open(RECORD_GUI);
     app->vd = view_dispatcher_alloc();
@@ -872,24 +757,10 @@ static App* app_alloc(void) {
     view_dispatcher_set_navigation_event_callback(app->vd, navigation_cb);
     view_dispatcher_set_tick_event_callback(app->vd, tick_cb, furi_ms_to_ticks(TICK_MS));
 
-    app->menu = submenu_alloc();
-    submenu_set_header(app->menu, "WiFi RSSI Finder");
-    submenu_add_item(app->menu, "Scan starten", MenuScan, menu_cb, app);
-    submenu_add_item(app->menu, "AP-Liste / Suche", MenuList, menu_cb, app);
-    submenu_add_item(app->menu, "Kanaluebersicht", MenuChan, menu_cb, app);
-    submenu_add_item(app->menu, "Board-Info", MenuInfo, menu_cb, app);
-    submenu_add_item(app->menu, "Einstellungen", MenuSettings, menu_cb, app);
-    submenu_add_item(app->menu, "Hinweise", MenuAbout, menu_cb, app);
-    view_dispatcher_add_view(app->vd, ViewMenu, submenu_get_view(app->menu));
-
-    app->v_scan = make_view(app, scan_draw, scan_input);
-    app->v_list = make_view(app, list_draw, list_input);
-    app->v_track = make_view(app, track_draw, track_input);
-    app->v_chan = make_view(app, chan_draw, chan_input);
-    view_dispatcher_add_view(app->vd, ViewScan, app->v_scan);
-    view_dispatcher_add_view(app->vd, ViewList, app->v_list);
-    view_dispatcher_add_view(app->vd, ViewTrack, app->v_track);
-    view_dispatcher_add_view(app->vd, ViewChan, app->v_chan);
+    for(ViewId id = ViewMenu; id <= ViewChan; id++) {
+        app->views[id] = make_view(app, id);
+        view_dispatcher_add_view(app->vd, id, app->views[id]);
+    }
 
     app->info = text_box_alloc();
     app->info_text = furi_string_alloc();
@@ -907,7 +778,7 @@ static App* app_alloc(void) {
 
     /* UART only while the app runs; closed in app_free on every exit path. */
     app->uart = uart_client_alloc(UART_CLIENT_BAUD, on_line, app);
-    app->uart_unavailable = (app->uart == NULL);
+    app->ui.uart_unavailable = (app->uart == NULL);
     if(app->uart) {
         furi_mutex_acquire(app->mutex, FuriWaitForever);
         session_probe(app->session, now_ms());
@@ -917,7 +788,7 @@ static App* app_alloc(void) {
 }
 
 static void app_free(App* app) {
-    /* stop the board first, then release the USART */
+    /* stop the board first (STOP / RSSI_STOP / STA_STOP), then release the USART */
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     if(app->uart) session_shutdown(app->session);
     flush_pending(app);
@@ -929,19 +800,8 @@ static void app_free(App* app) {
         app->uart = NULL;
     }
 
-    view_dispatcher_remove_view(app->vd, ViewMenu);
-    view_dispatcher_remove_view(app->vd, ViewScan);
-    view_dispatcher_remove_view(app->vd, ViewList);
-    view_dispatcher_remove_view(app->vd, ViewTrack);
-    view_dispatcher_remove_view(app->vd, ViewChan);
-    view_dispatcher_remove_view(app->vd, ViewInfo);
-    view_dispatcher_remove_view(app->vd, ViewSettings);
-    view_dispatcher_remove_view(app->vd, ViewAbout);
-    submenu_free(app->menu);
-    view_free(app->v_scan);
-    view_free(app->v_list);
-    view_free(app->v_track);
-    view_free(app->v_chan);
+    for(ViewId id = ViewMenu; id < ViewCount; id++) view_dispatcher_remove_view(app->vd, id);
+    for(ViewId id = ViewMenu; id <= ViewChan; id++) view_free(app->views[id]);
     text_box_free(app->info);
     furi_string_free(app->info_text);
     variable_item_list_free(app->settings_list);

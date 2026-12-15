@@ -43,6 +43,12 @@ Solange diese Tabelle leer ist: **kein Flashen** eigener Firmware auf das 5Ghost
   `auth=`/`uid=` aus der Board-Kennung; geht dieser Sektor verloren, ist die Original-App womöglich
   nicht mehr nutzbar – das ließe sich mit dem Flasher eventuell **nicht** reparieren.
 
+### Zwischen eigenen Versionen wechseln
+
+Eigene Firmware 0.1.0 ↔ 0.2.0: gleiche drei Bereiche, gleicher Flasher, Bootloader-Images identisch.
+Ablauf zurück zu 0.1.0: `FLASH_AND_TEST.md` Abschnitt 6. FAP 0.2.0 läuft mit Firmware 0.1.0 (ohne Stationen)
+und mit der Original-Firmware (ohne RSSI-Schnellmodus und ohne Stationen).
+
 ### Regeln für eigene Firmware
 
 1. Erst auf einem **separaten** BW16-Board testen, nie zuerst auf dem einzigen 5Ghost-Board.

@@ -1,5 +1,10 @@
 # Flashen und Testen – Schritt für Schritt
 
+> **Update von 0.1.0 auf 0.2.0:** Board vom Flipper trennen, auf der Web-Flasher-Seite verbinden und
+> „Firmware flashen“ (zeigt 0.2.0). Danach auf der Seite „Kennung abfragen“: `fw=0.2.0`, `feat=…sta_scan`.
+> Neue FAP `wifi_rssi_finder-0.2.0-api88.2.fap` herunterladen und die alte Datei auf dem Flipper ersetzen.
+> Zurück zu 0.1.0: Abschnitt 6.
+
 Reihenfolge einhalten. Jeder Schritt sagt, was du erwarten solltest und was zu tun ist, wenn es anders aussieht.
 Alle Befehle im Projektordner in PowerShell ausführen.
 
@@ -80,17 +85,23 @@ python tools\wrf_serial_test.py --port COM5
 ```
 Erwartet (Auszug):
 ```
-[INFO] Startmeldung - WRF firmware 0.1.0 ready, radio=ok, ...
-[OK  ] HELLO -> IDENT - IDENT:brand=WRF;fw=0.1.0;proto=2;feat=listap,rssi_track
+[INFO] Startmeldung - WRF firmware 0.2.0 ready, radio=ok, ...
+[OK  ] HELLO -> IDENT - IDENT:brand=WRF;fw=0.2.0;proto=2;feat=listap,rssi_track,sta_scan
 [OK  ] LISTAP Dauer - ~11 s
 [OK  ] Netze gefunden - n gesamt, x × 2,4 GHz, y × 5 GHz
 [INFO] Firmware-Diagnose - sweep finished, channels refused by driver: 0
 [OK  ] RSSI-Rate - ~2 Zeilen/s
+[OK  ] STAS-Statuszeilen - ~1/s
+[OK  ] Stationen beobachtet - n   (0 ist kein Fehler: leise Geräte)
 Ergebnis: … 0 FAIL
 ```
 Dann gezielt den eigenen Router verfolgen und dabei durch die Wohnung gehen:
 ```powershell
 python tools\wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --track-seconds 60
+```
+Stationsübersicht für den eigenen Router (passiv, nur Header), z. B. 60 s:
+```powershell
+python tools\wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --skip-track --sta-seconds 60
 ```
 Die Startmeldung erscheint nur, wenn das Skript beim RST schon läuft. Sonst steht dort nichts, das ist kein Fehler.
 
@@ -103,21 +114,42 @@ Jeder Lauf schreibt ein Log nach `logs\serial_test_*.log` – bei Problemen dies
 | 0 Netze, aber Router in der Nähe | Promiscuous-Empfang klappt nicht – Log mitschicken |
 | nur 2,4 GHz, `channels refused` > 0 | Treiber lehnt 5-GHz-Kanäle wegen des SDK-Standard-Ländercodes ab (Firmware ändert ihn bewusst nicht) |
 | RSSI-Rate ~2/s, aber viele `---` | Ziel-AP auf diesem Kanal schwach/nicht hörbar; Kanal prüfen |
+| Stationen nur mit `R`, ohne RSSI | Board hört nur den AP, nicht die Geräte (bekannte Grenze, `AUDIT_CLIENTS_UI.md` §2.5) – bitte melden |
+| 0 Stationen, aber `frames_bss` steigt | nur Beacons des AP gehört; Geräte leise oder auf ac/ax-Raten – Log mitschicken |
 
 ## 4. Mit dem Flipper testen
 
-1. `dist\wrf_rssi_finder-0.1.0-api88.2.fap` per qFlipper nach `SD/apps/GPIO/` kopieren
+1. `dist\wifi_rssi_finder-0.2.0-api88.2.fap` (oder Download auf der Web-Flasher-Seite) per qFlipper als
+   `SD/apps/GPIO/wifi_rssi_finder.fap` speichern
    (Flipper-Firmware Official 1.5.x / API 88.x; bei anderer Firmware siehe `docs/BUILD.md`).
 2. USB-C vom Board abziehen, Board auf den Flipper stecken.
 3. Flipper → Apps → GPIO → **WiFi RSSI Finder** (die App fragt beim Start mit `HELLO` nach dem Board) → **Board-Info**.
-   - zeigt `Board: WRF`, `Firmware: 0.1.0`, `Protokoll: 2`, `Modus: schnell (RSSI_START)` → die Flipper-UART ist
+   - zeigt `Board: WRF`, `Firmware: 0.2.0`, `Protokoll: 2`, `Modus: schnell (RSSI_START)`, `Stationsscan: verfuegbar` → die Flipper-UART ist
      richtig verbunden. **Bitte notieren, das klärt die offene Pin-Frage.**
    - zeigt `Board: keine IDENT-Antwort` → die Flipper-Pins erreichen die Firmware nicht. In **Einstellungen → Debug**
      einschalten, App neu starten, Board-Info erneut öffnen (zeigt die letzten Rohzeilen) und ein Foto schicken.
-   - Dann **Scan starten** → **AP-Liste / Suche** → Netz wählen → Suche: Werte sollten etwa zweimal pro Sekunde kommen.
+   - Dann **WLAN-Scan starten** → Liste erscheint → eigenes Netz wählen → **OK** (Details) → **OK** = RSSI-Suche:
+     Werte sollten etwa zweimal pro Sekunde kommen. **Zurück** → Details → **Rechts** = Stationen: Nach einigen
+     Sekunden erscheinen eigene Geräte (z. B. Handy, das gerade surft). Mit **OK** Details einer Station.
 4. Danach `docs/HARDWARE_TESTPLAN.md` Abschnitt 4 abarbeiten, Ergebnisse in `CHANGELOG.md` → „Hardwaretests“.
 
-## 5. Zurück zur Original-Firmware
+## 5. Zurück zur Original-Firmware (Abschnitt 6: zurück zu WRF 0.1.0)
 
 Wie Schritt 1: Board vom Flipper trennen, Browser-Flasher, Original 2.9.0. Die Original-App funktioniert danach
 wieder wie vorher. Die neue App stört die Original-App nicht und kann installiert bleiben.
+
+## 6. Zurück zu WRF 0.1.0
+
+Firmware 0.1.0 und FAP 0.1.0 liegen unverändert im Git-Verlauf (Commit `81cf937`). Am saubersten in einem
+eigenen Arbeitsordner, damit Quellen, Images und Prüfsummen zusammenpassen:
+```powershell
+git worktree add ..\Flipper-RSSI-0.1.0 81cf937
+```
+```powershell
+cd ..\Flipper-RSSI-0.1.0; powershell -ExecutionPolicy Bypass -File tools\flash_firmware.ps1 -Port COM5 -Target 5Ghost
+```
+Das Skript dieser Version baut 0.1.0 neu und vergleicht gegen deren `SHA256SUMS.txt`. Die FAP 0.1.0 liegt dort
+unter `dist\wifi_rssi_finder-0.1.0-api88.2.fap`. Aufräumen danach: `git worktree remove ..\Flipper-RSSI-0.1.0`.
+
+FAP 0.2.0 funktioniert auch mit Firmware 0.1.0 – nur ohne Stationsübersicht. Meist reicht es also, nur die
+Firmware zurückzusetzen.

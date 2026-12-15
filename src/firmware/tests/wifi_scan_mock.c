@@ -54,6 +54,40 @@ bool wifi_scan_get(uint16_t idx, WifiApRecord* out) {
     return true;
 }
 
+bool wifi_sta_start(const uint8_t bssid[6], uint16_t channel) {
+    if(g_mock.fail_sta) return false;
+    sta_track_init(&g_mock.sta, bssid);
+    g_mock.sta_on = true;
+    g_mock.sta_channel = channel;
+    return true;
+}
+
+bool wifi_sta_snapshot(StaTrack* out, uint32_t now_ms) {
+    if(!g_mock.sta_on) return false;
+    sta_track_expire(&g_mock.sta, now_ms);
+    *out = g_mock.sta;
+    for(uint16_t i = 0; i < g_mock.sta.count; i++)
+        g_mock.sta.e[i].dirty = false;
+    return true;
+}
+
+void wifi_sta_stop(void) {
+    g_mock.sta_on = false;
+}
+
+void mock_radio_frame(const uint8_t* frame, size_t len, int8_t rssi, uint32_t now_ms) {
+    if(g_mock.sta_on) sta_track_frame(&g_mock.sta, frame, len, rssi, now_ms);
+}
+
+void mock_build_hdr(uint8_t out[24], uint8_t fc0, uint8_t fc1, const uint8_t a1[6], const uint8_t a2[6], const uint8_t a3[6]) {
+    memset(out, 0, 24);
+    out[0] = fc0;
+    out[1] = fc1;
+    memcpy(out + 4, a1, 6);
+    memcpy(out + 10, a2, 6);
+    memcpy(out + 16, a3, 6);
+}
+
 void wifi_scan_abort(void) {
     g_mock.scanning = false;
     g_mock.aborts++;

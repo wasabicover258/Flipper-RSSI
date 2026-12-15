@@ -1,5 +1,46 @@
 # Änderungsprotokoll
 
+## 0.2.0 – 15.12.2026
+
+### Audit
+- `docs/AUDIT_CLIENTS_UI.md`: Stand vor 0.2.0, SDK-Nachweise für den Empfang von Daten-Frames, Zuordnungsregeln,
+  Begriffe, Grenzen (ein Kanal, kein ac/ax-Dekodieren angenommen, zufällige MACs), BLOCKIERT: „aktuell verbunden“,
+  OUI-Namen, Stationen mit Original-Firmware (`STASCAN` wird bewusst nicht genutzt).
+
+### Firmware (wrf/2, `proto` bleibt 2, neues Feature-Wort `sta_scan`)
+- `STA_START <bssid> <kanal>` / `STA_STOP`, Ausgabe `STAS:` (1/s), `STA2:` (geänderte Stationen), `STAS:END`;
+  Fehler `ERR:STA_START:busy|radio`, `ERR:CMD:args`; Ende nach 60 s ohne Befehl.
+- Neu `src/firmware/sta_track.c/.h`: Zuordnung nur aus Frame Control und Adressen, Belege `DRAUPL`,
+  RSSI nur von Frames der Station, 32 Einträge, 300 s Ablauf, Verdrängung ab 60 s.
+- `wifi_scan_ameba.cpp`: Stationsmodus im bestehenden Promiscuous-Callback, Kopie unter `rtw_enter_critical`.
+- Version zentral in `config.h` (`WRF_FW_VERSION`); Build-, Flash- und Seitenskript lesen sie von dort.
+- Image `km0_km4_image2.bin` SHA-256 `fcf5ce6010df56c1…`; Bootloader unverändert.
+
+### FAP 0.2.0
+- Stationsübersicht: AP-Details → Rechts. Liste mit Einschätzung (gefüllt = wahrsch. zugeordnet, halb = Anmeldung
+  gesehen, leer = nur beobachtet, Kreuz = Abmeldung gesehen), MAC, RSSI oder `--`, Alter; Filter; Station-Details
+  mit 10 Zeilen und Legende. Zustände: startet, läuft, keine Antwort, beendet, abgelehnt, Tabelle voll.
+- Mit Firmware ohne `sta_scan` (0.1.0, Original) deaktiviert, mit Hinweis.
+- Neue Oberfläche: zentrale Konstanten (`ui.h`), Renderer (`ui.c`), Ansichten (`views.c`), eigenes Menü,
+  Statusleiste nur mit echten Werten, Hinweisleiste mit Tastensymbolen, AP-Details als Zwischenschritt,
+  Dialoge (Board beschäftigt, Funktion nicht verfügbar), Auswahl an BSSID/MAC gebunden.
+- `application.fam`: `fap_version` 0.2, neue Quellen. Build 51 804 Byte, SHA-256 `a0b8baa6c984a0cb…`.
+
+### Web-Flasher und Werkzeuge
+- Seite: Schaltfläche „Stationen“ je Netz (nur bei `sta_scan`), Stationstabelle mit Einschätzung und Belegen.
+- Simulator (`?sim=1`) als Firmware 0.2.0 mit synthetischen Stationen `02:53:49:4D:00:xx`.
+- `tools/wrf_serial_test.py`: Stationstest mit Feldprüfung (`--sta-seconds`), übersprungen ohne `sta_scan`.
+- `tools/ui_preview/`: Schriften aus dem lokalen ufbt-SDK lesen, alle Ansichten als PNG rendern, Randprüfung.
+- `tools/test_webflasher.mjs`: Version aus `config.h`, Prüfung der Simulator-Stationszeilen.
+
+### Tests (alle ohne Hardware)
+- FAP-Kern 274/274, Firmware + Integration 440/440, UI-Layout 27 Ansichten ohne Fehler,
+  Testwerkzeug gegen Simulator 28 OK / 0 FAIL, Web-Flasher 32/32. Übersicht: `docs/TESTMATRIX.md`.
+
+### Hardwaretests
+- 0.1.0: geflasht und genutzt laut Nutzerangabe (Scan und RSSI-Suche funktionieren), ohne Logs.
+- 0.2.0: **noch keine**. Ablauf: `docs/HARDWARE_TESTPLAN.md` §5.
+
 ## 0.1.0 – 15.12.2026
 
 ### Phase 0 – Audit

@@ -273,6 +273,83 @@ static WrfLineType parse_rssi(const char* s, size_t len, WrfRssi* r) {
     return WrfLineRssi;
 }
 
+uint8_t wrf_sta_flag(char c) {
+    switch(c) {
+    case 'D':
+        return WRF_STA_DATA_TX;
+    case 'R':
+        return WRF_STA_DATA_RX;
+    case 'A':
+        return WRF_STA_ASSOC;
+    case 'U':
+        return WRF_STA_AUTH;
+    case 'P':
+        return WRF_STA_PROBE;
+    case 'L':
+        return WRF_STA_LEAVE;
+    default:
+        return 0;
+    }
+}
+
+static bool is_dash(Span s) {
+    return s.n == 1 && s.p[0] == '-';
+}
+
+/* STA2:<mac>|<flags>|<last>|<rssi or ->|<rssi_age_ms or ->|<frames>|<first_ago_ms>|<last_ago_ms> */
+static WrfLineType parse_sta(const char* s, size_t len, WrfSta* st) {
+    Span f[MAX_FIELDS];
+    size_t n = split(s, len, '|', f, MAX_FIELDS);
+    memset(st, 0, sizeof(*st));
+    if(n != 8) return WrfLineMalformed;
+    if(!wrf_parse_mac(f[0].p, f[0].n, st->mac)) return WrfLineMalformed;
+    if(st->mac[0] & 1u) return WrfLineMalformed; /* a station is never a group address */
+    if(f[1].n == 0 || f[1].n > 6) return WrfLineMalformed;
+    if(!is_dash(f[1])) {
+        for(size_t i = 0; i < f[1].n; i++) {
+            uint8_t b = wrf_sta_flag(f[1].p[i]);
+            if(!b || (st->flags & b)) return WrfLineMalformed; /* unknown or repeated letter */
+            st->flags |= b;
+        }
+    }
+    if(f[2].n != 1) return WrfLineMalformed;
+    if(f[2].p[0] != '-') {
+        st->last = wrf_sta_flag(f[2].p[0]);
+        if(!st->last || !(st->flags & st->last)) return WrfLineMalformed;
+    }
+    if(is_dash(f[3]) != is_dash(f[4])) return WrfLineMalformed;
+    if(is_dash(f[3])) {
+        st->rssi = WRF_RSSI_INVALID;
+    } else {
+        long v;
+        uint32_t age;
+        if(!parse_int(f[3], -200, 50, &v) || !parse_u32(f[4], &age)) return WrfLineMalformed;
+        st->rssi = (v <= -1 && v >= -120) ? (int16_t)v : WRF_RSSI_INVALID;
+        st->rssi_age_ms = age;
+    }
+    if(!parse_u32(f[5], &st->frames) || !parse_u32(f[6], &st->first_ago_ms) || !parse_u32(f[7], &st->last_ago_ms))
+        return WrfLineMalformed;
+    if(st->last_ago_ms > st->first_ago_ms || st->frames == 0) return WrfLineMalformed;
+    return WrfLineSta;
+}
+
+/* STAS:<bssid>|<ch>|<stations>|<frames_all>|<frames_bss>|<full_drops>|<elapsed_ms> */
+static WrfLineType parse_sta_status(const char* s, size_t len, WrfStaStatus* st) {
+    Span f[MAX_FIELDS];
+    size_t n = split(s, len, '|', f, MAX_FIELDS);
+    memset(st, 0, sizeof(*st));
+    if(n != 7) return WrfLineMalformed;
+    if(!wrf_parse_mac(f[0].p, f[0].n, st->bssid)) return WrfLineMalformed;
+    long ch, cnt;
+    if(!parse_int(f[1], 1, 196, &ch) || !parse_int(f[2], 0, 1000, &cnt)) return WrfLineMalformed;
+    st->channel = (uint16_t)ch;
+    st->stations = (uint16_t)cnt;
+    if(!parse_u32(f[3], &st->frames_all) || !parse_u32(f[4], &st->frames_bss) || !parse_u32(f[5], &st->full_drops) ||
+       !parse_u32(f[6], &st->elapsed_ms))
+        return WrfLineMalformed;
+    return WrfLineStaStatus;
+}
+
 WrfLineType wrf_parse_line(const char* line, WrfLine* out) {
     if(!line || !out) return WrfLineMalformed;
     memset(out, 0, sizeof(*out));
@@ -300,6 +377,12 @@ WrfLineType wrf_parse_line(const char* line, WrfLine* out) {
         t = WrfLineRssiEnd;
     } else if(starts_with(line, len, "RSSI:")) {
         t = parse_rssi(line + 5, len - 5, &out->u.rssi);
+    } else if(len == 8 && starts_with(line, len, "STAS:END")) {
+        t = WrfLineStaEnd;
+    } else if(starts_with(line, len, "STAS:")) {
+        t = parse_sta_status(line + 5, len - 5, &out->u.sta_status);
+    } else if(starts_with(line, len, "STA2:")) {
+        t = parse_sta(line + 5, len - 5, &out->u.sta);
     } else if(len == 4 && starts_with(line, len, "PONG")) {
         t = WrfLinePong;
     } else if(starts_with(line, len, "ERR:")) {
@@ -337,6 +420,14 @@ size_t wrf_cmd_rssi_start(char* buf, size_t size, const uint8_t bssid[6], uint16
     char mac[18];
     wrf_format_mac(bssid, mac);
     int n = snprintf(buf, size, "RSSI_START %s %u\n", mac, (unsigned)channel);
+    if(n < 0 || (size_t)n >= size) return 0;
+    return (size_t)n;
+}
+
+size_t wrf_cmd_sta_start(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel) {
+    char mac[18];
+    wrf_format_mac(bssid, mac);
+    int n = snprintf(buf, size, "STA_START %s %u\n", mac, (unsigned)channel);
     if(n < 0 || (size_t)n >= size) return 0;
     return (size_t)n;
 }

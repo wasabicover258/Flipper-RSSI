@@ -12,7 +12,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST = os.path.join(ROOT, "dist")
 OUT = os.path.join(ROOT, "site", "files")
-FW_VERSION = "0.1.0"
+import re
+
+FW_VERSION = re.search(r'WRF_FW_VERSION\s+"([0-9.]+)"',
+                       open(os.path.join(ROOT, "src", "firmware", "config.h"), encoding="utf-8").read()).group(1)
 FW_PREFIX = "wrf_bw16-%s-" % FW_VERSION
 FW_PARTS = ["imgtool_flashloader_amebad.bin", "km0_boot_all.bin", "km4_boot_all.bin", "km0_km4_image2.bin"]
 

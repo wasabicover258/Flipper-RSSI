@@ -1,7 +1,8 @@
 # Eigene BW16-Firmware – Stand
 
 **Kurz:** Die Firmware **kompiliert reproduzierbar** für den BW16 (Realtek AmebaD Arduino-Paket 3.1.7,
-Board „Ai-Thinker BW16“). Sie ist **nicht auf Hardware getestet und nicht geflasht.**
+Board „Ai-Thinker BW16“). Version 0.1.0 wurde laut Nutzerangabe per Web-Flasher geflasht (Scan und RSSI-Suche
+funktionieren). **Version 0.2.0 (Stationsübersicht) ist auf Hardware ungetestet.**
 Flashen und Testen: **`docs/FLASH_AND_TEST.md`** (Schritt für Schritt). Für das 5Ghost-Board verlangt das
 Flash-Skript zuerst einen eingetragenen Recovery-Nachweis (`RECOVERY.md`).
 
@@ -11,16 +12,20 @@ Flash-Skript zuerst einen eingetragenen Recovery-Nachweis (`RECOVERY.md`).
 |---|---|---|
 | `config.h` | Versionen, Grenzen, Zeitlimits | fertig |
 | `uart_protocol.c/.h` | begrenzte Zeilenannahme, Befehlsparser, Antwortformate (wrf/2) | fertig, host-getestet |
-| `app_main.c/.h` | Zustandsmaschine IDLE / SCANNING / TRACKING, Timeouts, `STOP` | fertig, host-getestet |
+| `app_main.c/.h` | Zustandsmaschine IDLE / SCANNING / TRACKING / STATIONS, Timeouts, `STOP` | fertig, host-getestet |
+| `sta_track.c/.h` | passive Stationszuordnung aus Header-Feldern (ab 0.2.0) | fertig, host-getestet |
 | `beacon_parse.c/.h` | Beacon-/Probe-Response-Parser (SSID, DS/HT-Kanal, RSN/WPA, PMF) | fertig, host-getestet |
 | `wifi_scan.h` | Schnittstelle Funk-Backend (nur Empfang) | fertig |
 | `wifi_scan_ameba.cpp` | Backend für RTL8720DN über Promiscuous-Empfang | **kompiliert, Laufzeit ungetestet** |
 | `firmware.ino` | Arduino-Einstieg, UART auf `Serial` und `Serial1` | **kompiliert, Laufzeit ungetestet** |
-| `tests/` | Mock-Backend, Unit- und Integrationstests | 304 Prüfungen grün |
-| `tests/sim_main.c` | Host-Simulator (Kern + Mock) für `tools/wrf_serial_test.py` | Testwerkzeug 22/22 OK |
+| `tests/` | Mock-Backend, Unit- und Integrationstests | 440 Prüfungen grün |
+| `tests/sim_main.c` | Host-Simulator (Kern + Mock, synthetische `SIM`-Stationen) für `tools/wrf_serial_test.py` | Testwerkzeug 28/28 OK |
 
 Verhalten auf dem Board:
-- Funkmodul wird beim Start eingeschaltet; Startmeldung auf USB: `# WRF firmware 0.1.0 ready, radio=ok|FAIL`.
+- Funkmodul wird beim Start eingeschaltet; Startmeldung auf USB: `# WRF firmware 0.2.0 ready, radio=ok|FAIL`.
+- Stationsübersicht (`STA_START`): Promiscuous-Empfang fest auf dem Kanal des AP; jeder Frame wird im Callback
+  unter `rtw_enter_critical` an `sta_track_frame()` übergeben (nur Header, Länge ≥ 24). Jede Sekunde wird die
+  Tabelle unter derselben Sperre kopiert und ausgegeben.
 - Kanäle, die der Treiber ablehnt (`wifi_set_channel` ≠ 0, z. B. wegen des SDK-Standard-Ländercodes), werden
   übersprungen statt falsch zugeordnet; nach jedem Sweep auf USB: `# sweep finished, channels refused by driver: N`.
 - `RSSI_START` auf einen abgelehnten Kanal → `ERR:RSSI_START:radio`.
@@ -42,6 +47,9 @@ Pfade relativ zu `packages/realtek/hardware/AmebaD/3.1.7/`.
 | Include-Reihenfolge (wiring.h, dann SDK in `extern "C"`) | `cores/ambd/wifi_drv.cpp:1-22` |
 | `CONFIG_PROMISC` aktiv | `system/component/common/drivers/wlan/realtek/include/autoconf.h:246` |
 | BW16: `Serial` = LOG-UART PA7/PA8, `Serial1` = LP-UART PB1 (TX) / PB2 (RX) | `variants/rtl8720dn_bw16/variant.h:53-58, 114-119` |
+| Stationen: `RTW_PROMISC_ENABLE_2 = 3 /**< Fetch all 802.11 packets*/` liefert auch Daten-Frames | `…/include/wifi_constants.h:553` |
+| Stationen: Adressfelder und To/From-DS so gelesen wie im Realtek-Beispiel | `system/component/common/api/wifi/wifi_promisc.c:388-433` |
+| `millis()` im Callback (nur Zählerlesen) | `cores/ambd/wiring.c:76` |
 
 **Lizenzen:** SDK-Quellen und -Header von Realtek: Apache-2.0 (Dateiköpfe, z. B. `wifi_conf.h`).
 Repository `Ameba-AIoT/ameba-arduino-d`: MIT (laut GitHub). Die vorkompilierten Bibliotheken
@@ -64,7 +72,8 @@ Gebrauch unkritisch; **vor einer Weitergabe eigener Firmware-Binärdateien klär
    Beides gilt für andere Boards; für das 5Ghost-Board ist keines belegt.
    *Gegenmaßnahme:* Die Firmware lauscht auf **beiden** UARTs und antwortet auf der, von der der Befehl kam.
    *Nachweis:* Durchgangsprüfung Flipper-Pin 13/14 ↔ BW16 PB1/PB2 bzw. PA7/PA8, oder Hardwaretest 4.3.
-2. **Laufzeitverhalten** (Promiscuous-Empfang auf allen 38 Kanälen, RSSI-Werte, Stabilität) – nur auf Hardware prüfbar.
+2. **Laufzeitverhalten** – Scan und RSSI-Suche (0.1.0) laut Nutzerangabe auf dem 5Ghost-Board funktionsfähig
+   (keine Logs). **Stationsübersicht (0.2.0) auf Hardware ungetestet**; Grenzen siehe `AUDIT_CLIENTS_UI.md` §2.5.
 3. **Recovery-Nachweis** (`RECOVERY.md`) – Voraussetzung für jedes Flashen.
 4. Lizenz der Realtek-Binärbibliotheken für eine Weitergabe.
 
@@ -80,8 +89,9 @@ Grund für den kurzen Ordner: Die GCC 6.5 des Pakets bricht bei Pfaden über 260
 (`CreateProcess: No such file or directory`, `bits/c++allocator.h: No such file or directory`).
 Das Skript bindet den Ordner deshalb vorübergehend per `subst` als Laufwerk ein und löst ihn am Ende wieder.
 
-Ergebnis 15.12.2026: 684 796 Byte (32 %), keine Warnungen im eigenen Code, frischer Build bit-identisch:
-`km0_km4_image2.bin` SHA-256 `d407f889e081ed76a8b89375e36ec9337914a46336410fb24295d1526bf5335e` (alle drei Images in `dist/firmware/SHA256SUMS.txt`).
+Ergebnis 0.2.0 (15.12.2026): keine Warnungen im eigenen Code; `km0_km4_image2.bin` 675 840 Byte,
+SHA-256 `fcf5ce6010df56c181059feb28580f8dfa9e2565e3df524c6581b8ac12bc48d5`. Bootloader-Images unverändert gegenüber 0.1.0.
+Alle Images in `dist/firmware/SHA256SUMS.txt`. Version 0.1.0 (`d407f889…`) liegt im Git-Verlauf (Commit `81cf937`).
 
 ## Hochladen
 

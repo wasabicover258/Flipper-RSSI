@@ -2,12 +2,13 @@
 """
 WRF firmware test over a serial port (USB-C of the BW16 / 5Ghost board) - no Flipper needed.
 
-Sends only passive commands: HELLO, CAPS, PING, LISTAP, RSSI_START/RSSI_STOP, STOP
+Sends only passive commands: HELLO, CAPS, PING, LISTAP, RSSI_START/RSSI_STOP, STA_START/STA_STOP, STOP
 (plus one deliberately unknown word to check the error path). With the ORIGINAL 5Ghost firmware it
 only sends HELLO, LISTAP and STOP (all documented in docs/PHASE0_AUDIT.md).
 
   python tools/wrf_serial_test.py --port COM5                 automatic test, log in logs/
   python tools/wrf_serial_test.py --port COM5 --bssid AA:BB:CC:DD:EE:FF --track-seconds 30
+  python tools/wrf_serial_test.py --port COM5 --sta-seconds 60  longer passive station overview
   python tools/wrf_serial_test.py --port COM5 --monitor       type commands yourself
   python tools/wrf_serial_test.py --sim build/wrf_sim.exe     against the host simulator
 
@@ -399,6 +400,96 @@ def test_track(link, r, bssid, ch, seconds):
     (r.ok if line else r.fail)("RSSI_STOP -> RSSI:END", line or "keine Antwort")
 
 
+STA_FLAGS = "DRAUPL"
+MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
+
+def parse_sta2(fields):
+    """Same field rules as the FAP parser (src/fap/protocol.c parse_sta). Returns dict or None."""
+    if len(fields) != 8 or not MAC_RE.match(fields[0].upper()) or int(fields[0][:2], 16) & 1:
+        return None
+    flags, last, rssi, rage = fields[1], fields[2], fields[3], fields[4]
+    if flags == "-" or any(c not in STA_FLAGS for c in flags) or len(set(flags)) != len(flags) or last not in flags:
+        return None
+    if (rssi == "-") != (rage == "-"):
+        return None
+    try:
+        frames, first_ago, last_ago = int(fields[5]), int(fields[6]), int(fields[7])
+        rv = None if rssi == "-" else int(rssi)
+    except ValueError:
+        return None
+    if frames <= 0 or last_ago > first_ago or (rv is not None and not -120 <= rv <= -1):
+        return None
+    return {"mac": fields[0].upper(), "flags": flags, "last": last, "rssi": rv, "frames": frames, "last_ago": last_ago}
+
+
+def sta_assess(s):
+    if s["last"] == "L":
+        return "Abmeldung gesehen"
+    if "D" in s["flags"] or "R" in s["flags"]:
+        return "wahrsch. zugeordnet"
+    if "A" in s["flags"] or "U" in s["flags"]:
+        return "Anmeldung gesehen"
+    return "nur beobachtet"
+
+
+def test_stations(link, r, bssid, ch, seconds):
+    link.send("STA_START %s %d" % (bssid, ch))
+    t0 = time.time()
+    last_ping = t0
+    status, bad, stations, errs = [], [], {}, []
+    print("    Passive Stationsuebersicht fuer %s auf Kanal %d, %d s:" % (bssid, ch, seconds))
+    while time.time() - t0 < seconds:
+        if time.time() - last_ping > 5:
+            link.send("PING")
+            last_ping = time.time()
+        line = link.read_line(0.2)
+        if line is None:
+            continue
+        if line.startswith("ERR:"):
+            errs.append(line)
+            break
+        if line == "STAS:END":
+            errs.append("STAS:END vor STA_STOP")
+            break
+        if line.startswith("STAS:"):
+            p = line[5:].split("|")
+            if len(p) == 7 and p[0].upper() == bssid.upper() and all(x.isdigit() for x in p[1:]):
+                status.append([int(x) for x in p[1:]])
+            else:
+                bad.append(line)
+        elif line.startswith("STA2:"):
+            s = parse_sta2(line[5:].split("|"))
+            if s is None:
+                bad.append(line)
+            else:
+                stations[s["mac"]] = s
+    if errs:
+        r.fail("STA_START", errs[0])
+        return
+    rate = len(status) / float(seconds)
+    (r.ok if 0.6 <= rate <= 1.4 else r.warn)("STAS-Statuszeilen", "%.2f/s (Soll ~1)" % rate)
+    (r.ok if not bad else r.fail)("STA-Zeilen gueltig", "%d ungueltig" % len(bad))
+    for l in bad[:5]:
+        r.info("ungueltig", l)
+    if status:
+        st = status[-1]
+        r.info("Zaehler", "Kanal %d, %d Stationen, %d Frames gesamt, %d dieser BSSID, %d verdraengt" % tuple(st[:5]))
+        (r.ok if st[0] == ch else r.fail)("STAS-Kanal = Zielkanal", "%d" % st[0])
+        (r.ok if st[1] >= len(stations) else r.warn)("Stationszahl konsistent", "STAS %d, Zeilen %d" % (st[1], len(stations)))
+    (r.ok if stations else r.warn)("Stationen beobachtet", "%d (keine = leise Geraete oder anderer Kanal, kein Fehler)" % len(stations))
+    if stations:
+        print()
+        print("    %-17s %-20s %-6s %5s %7s" % ("MAC", "Einschaetzung", "Belege", "RSSI", "Frames"))
+        for s in sorted(stations.values(), key=lambda s: -s["frames"]):
+            print("    %-17s %-20s %-6s %5s %7d" % (s["mac"], sta_assess(s), s["flags"],
+                                                  "-" if s["rssi"] is None else s["rssi"], s["frames"]))
+        print()
+    link.send("STA_STOP")
+    line = wait_for(link, lambda l: l == "STAS:END", 3)
+    (r.ok if line else r.fail)("STA_STOP -> STAS:END", line or "keine Antwort")
+
+
 def monitor(link):
     print("Monitor: Befehle eintippen (HELLO, LISTAP, RSSI_START <bssid> <kanal>, RSSI_STOP, STOP, PING). Ende: leere Zeile + Strg+C")
     stop = threading.Event()
@@ -433,6 +524,7 @@ def main():
     ap.add_argument("--track-seconds", type=int, default=15)
     ap.add_argument("--rounds", type=int, default=1, choices=[1, 2, 3])
     ap.add_argument("--skip-track", action="store_true")
+    ap.add_argument("--sta-seconds", type=int, default=20, help="Dauer der passiven Stationsuebersicht (0 = aus)")
     ap.add_argument("--monitor", action="store_true", help="interaktiv statt automatischem Test")
     ap.add_argument("--verbose", action="store_true", help="alle Rohzeilen anzeigen")
     ap.add_argument("--log", help="Logdatei (Standard: logs/serial_test_<zeit>.log)")
@@ -483,6 +575,22 @@ def main():
                     test_track(link, r, target["bssid"], target["ch"], a.track_seconds)
                 else:
                     r.warn("RSSI-Verfolgung uebersprungen", "kein Netz im Scan")
+            feats = ident.get("feat", "").split(",")
+            if a.sta_seconds <= 0:
+                pass
+            elif "sta_scan" not in feats:
+                r.info("Stationsuebersicht uebersprungen", "Firmware ohne sta_scan (braucht WRF ab 0.2.0)")
+            else:
+                print("== Stationsuebersicht (passiv)")
+                tgt = None
+                if a.bssid:
+                    tgt = next((x for x in aps if x["bssid"] == a.bssid.upper()), None)
+                    ch = a.channel or (tgt["ch"] if tgt else None)
+                    if ch is not None:
+                        test_stations(link, r, a.bssid.upper(), ch, a.sta_seconds)
+                elif aps:
+                    tgt = max(aps, key=lambda x: x["rssi"])
+                    test_stations(link, r, tgt["bssid"], tgt["ch"], a.sta_seconds)
         else:
             link.send("STOP")
     finally:

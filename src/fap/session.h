@@ -2,6 +2,7 @@
  * WiFi RSSI Finder – board session state machine (pure C11, single-threaded).
  *
  * IDLE -> PROBING -> SCANNING -> AP_LIST -> TRACKING -> (STOPPING) -> AP_LIST
+ *                                   AP_LIST -> STATIONS -> AP_LIST
  *                                   any -> ERROR
  *
  * The session never sends a command while a sweep is still running on the board
@@ -15,6 +16,7 @@
 #include "ap_table.h"
 #include "protocol.h"
 #include "rssi_filter.h"
+#include "sta_table.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +30,23 @@ typedef enum {
     SessionTracking,
     SessionStopping,
     SessionError,
+    SessionStations, /* passive station observation for one AP (own firmware, feat sta_scan) */
 } SessionState;
+
+typedef enum {
+    StaStartOk = 0,
+    StaStartUnsupported, /* no IDENT or firmware without feat sta_scan */
+    StaStartBusy, /* a LISTAP sweep is still running on the board */
+    StaStartInvalid, /* bad index or wrong state */
+} StaStartResult;
+
+typedef enum {
+    StaRunActive = 0, /* status lines arrive */
+    StaRunWaiting, /* started, no status line yet */
+    StaRunNoResponse, /* no status line for sta_timeout_ms: board gone or UART problem */
+    StaRunEnded, /* firmware sent STAS:END (e.g. its own idle timeout) */
+    StaRunRejected, /* firmware answered ERR:STA_START:... */
+} StaRunState;
 
 typedef enum {
     TrackModeCompat = 0, /* repeated LISTAP sweeps (original 5Ghost firmware) */
@@ -46,6 +64,7 @@ typedef struct {
     uint32_t track_interval_ms; /* pause between sweeps / expected sample period */
     uint32_t fast_watchdog_ms; /* fast mode: record a miss after this silence */
     uint32_t fast_keepalive_ms; /* fast mode: PING period */
+    uint32_t sta_timeout_ms; /* station scan: no STAS: line for this long -> StaRunNoResponse */
     uint8_t max_timeouts; /* consecutive sweep timeouts -> ERROR */
     uint8_t filter_window;
     RssiMode filter_mode;
@@ -86,6 +105,18 @@ typedef struct {
     uint32_t fast_last_ms;
     uint32_t fast_ping_ms; /* keep-alive: own firmware ends streams after 60 s of silence */
 
+    /* station observation */
+    StaTable sta;
+    uint8_t sta_bssid[6];
+    uint16_t sta_channel;
+    StaRunState sta_run;
+    WrfStaStatus sta_status; /* last STAS: line */
+    bool sta_have_status;
+    uint32_t sta_started_ms;
+    uint32_t sta_status_ms; /* local time of the last STAS: line */
+    uint32_t sta_ping_ms;
+    uint16_t sta_bad_lines; /* malformed STA2:/STAS: lines during the scan */
+
     char error[WRF_ERR_MAX];
     char last_fw_error[WRF_ERR_MAX];
 } Session;
@@ -112,6 +143,12 @@ void session_set_interval(Session* s, uint32_t interval_ms);
 void session_set_filter(Session* s, uint8_t window, RssiMode mode);
 
 bool session_fast_mode_available(const Session* s);
+/* Own firmware with feat=sta_scan. */
+bool session_sta_available(const Session* s);
+/* Start passive station observation for the AP at table index idx. */
+StaStartResult session_sta_start(Session* s, uint16_t idx, uint32_t now_ms);
+/* Stop the station observation (STA_STOP) and return to AP_LIST. Keeps the table for display. */
+void session_sta_stop(Session* s, uint32_t now_ms);
 const char* session_state_name(SessionState st);
 
 #ifdef __cplusplus

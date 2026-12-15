@@ -10,7 +10,40 @@
 #include "wifi_scan_mock.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <windows.h>
+
+/* SYNTHETIC stations for the station scan (locally administered MACs 02:53:49:4D:xx:xx, "SIM"). */
+static void sim_station_frames(uint32_t now) {
+    static uint32_t next = 0;
+    if(!g_mock.sta_on || now < next) return;
+    next = now + 250;
+    const uint8_t* B = g_mock.sta.bssid;
+    uint8_t s1[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01}; /* sends data to the AP: D, with RSSI */
+    uint8_t s2[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x02}; /* only receives data from the AP: R, no RSSI */
+    uint8_t s3[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x03}; /* probes only: P */
+    uint8_t s4[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x04}; /* associates, later deauth: A then L */
+    uint8_t h[24];
+    uint32_t phase = (now / 250) % 40;
+    mock_build_hdr(h, 0x08, 0x01, B, s1, B); /* data, ToDS */
+    mock_radio_frame(h, sizeof(h), (int8_t)(-58 - (int)(phase % 5)), now);
+    if(phase % 2 == 0) {
+        mock_build_hdr(h, 0x88, 0x02, s2, B, B); /* QoS data, FromDS */
+        mock_radio_frame(h, sizeof(h), -49, now);
+    }
+    if(phase == 5 || phase == 25) {
+        mock_build_hdr(h, 0x50, 0x00, s3, B, B); /* probe response AP -> station */
+        mock_radio_frame(h, sizeof(h), -49, now);
+    }
+    if(phase == 3) {
+        mock_build_hdr(h, 0x00, 0x00, B, s4, B); /* assoc request station -> AP */
+        mock_radio_frame(h, sizeof(h), -71, now);
+    }
+    if(phase == 30) {
+        mock_build_hdr(h, 0xC0, 0x00, s4, B, B); /* deauth AP -> station */
+        mock_radio_frame(h, sizeof(h), -49, now);
+    }
+}
 
 static void emit(const char* line, void* ctx) {
     (void)ctx;
@@ -49,6 +82,7 @@ int main(void) {
         /* slow synthetic drift, every 7th period missing */
         g_mock.next_rssi = (int16_t)(-55 - (int)((now / 1000) % 8));
         g_mock.next_rssi_missing = ((now / 500) % 7) == 0;
+        sim_station_frames(now);
         fw_app_poll(&app, now);
         Sleep(1);
     }

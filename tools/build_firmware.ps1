@@ -12,6 +12,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Cli = Join-Path $Root "tools\arduino-cli\arduino-cli.exe"
 $Fqbn = "realtek:AmebaD:Ai-Thinker_BW16"
+# single source of the version: src/firmware/config.h
+$Ver = [regex]::Match((Get-Content (Join-Path $Root "src\firmware\config.h") -Raw), 'WRF_FW_VERSION\s+"([0-9.]+)"').Groups[1].Value
+if(-not $Ver) { throw "WRF_FW_VERSION not found in config.h" }
 $IndexUrl = "https://github.com/Ameba-AIoT/ameba-arduino-d/raw/master/Arduino_package/package_realtek_amebad_index.json"
 
 # arduino-cli 1.6.0 is not stored in the repository: fetch the official build and check it.
@@ -62,12 +65,12 @@ directories:
     $Out = Join-Path $Root "dist\firmware"
     New-Item -ItemType Directory -Force $Out | Out-Null
     Get-ChildItem $Out -Filter "wrf_bw16-*" | Remove-Item -Force
-    Copy-Item "$($Tools.FullName)\km0_boot_all.bin" "$Out\wrf_bw16-0.1.0-km0_boot_all.bin" -Force
-    Copy-Item "$($Tools.FullName)\km4_boot_all.bin" "$Out\wrf_bw16-0.1.0-km4_boot_all.bin" -Force
-    Copy-Item "$($Tools.FullName)\km0_km4_image2.bin" "$Out\wrf_bw16-0.1.0-km0_km4_image2.bin" -Force
+    Copy-Item "$($Tools.FullName)\km0_boot_all.bin" "$Out\wrf_bw16-$Ver-km0_boot_all.bin" -Force
+    Copy-Item "$($Tools.FullName)\km4_boot_all.bin" "$Out\wrf_bw16-$Ver-km4_boot_all.bin" -Force
+    Copy-Item "$($Tools.FullName)\km0_km4_image2.bin" "$Out\wrf_bw16-$Ver-km0_km4_image2.bin" -Force
     # RAM flashloader the upload protocol loads first (used by the web flasher in site/)
-    Copy-Item "$($Tools.FullName)\imgtool_flashloader_amebad.bin" "$Out\wrf_bw16-0.1.0-imgtool_flashloader_amebad.bin" -Force
-    Copy-Item "$Build\application.axf" "$Out\wrf_bw16-0.1.0-application.axf" -Force
+    Copy-Item "$($Tools.FullName)\imgtool_flashloader_amebad.bin" "$Out\wrf_bw16-$Ver-imgtool_flashloader_amebad.bin" -Force
+    Copy-Item "$Build\application.axf" "$Out\wrf_bw16-$Ver-application.axf" -Force
     Get-FileHash "$Out\*.bin" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
         Out-File -Encoding ascii "$Out\SHA256SUMS.txt"
     Get-Content "$Out\SHA256SUMS.txt"

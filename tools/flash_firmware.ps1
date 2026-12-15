@@ -24,6 +24,8 @@ $Cli = Join-Path $Root "tools\arduino-cli\arduino-cli.exe"
 $Auto = if($ManualDownloadMode) { "Disable" } else { "Enable" }
 $Fqbn = "realtek:AmebaD:Ai-Thinker_BW16:EraseFlash=Disable,AutoUploadMode=$Auto"
 $Out = Join-Path $Root "dist\firmware"
+$Ver = [regex]::Match((Get-Content (Join-Path $Root "src\firmware\config.h") -Raw), 'WRF_FW_VERSION\s+"([0-9.]+)"').Groups[1].Value
+if(-not $Ver) { throw "WRF_FW_VERSION not found in config.h" }
 
 function Stop-Flash([string]$msg) { Write-Host "ABGEBROCHEN: $msg" -ForegroundColor Red; exit 1 }
 
@@ -70,7 +72,7 @@ directories:
     Get-Content "$Out\SHA256SUMS.txt" | ForEach-Object { $h, $n = $_ -split '\s+', 2; $sums[$n.Trim()] = $h }
     foreach($f in "km0_boot_all.bin", "km4_boot_all.bin", "km0_km4_image2.bin") {
         $h = (Get-FileHash "$($Tools.FullName)\$f" -Algorithm SHA256).Hash.ToLower()
-        $want = $sums["wrf_bw16-0.1.0-$f"]
+        $want = $sums["wrf_bw16-$Ver-$f"]
         if($h -ne $want) { Stop-Flash "$f im Werkzeugordner ($h) passt nicht zu dist\firmware ($want)" }
         Write-Host ("  {0,-20} {1}  OK" -f $f, $h)
     }

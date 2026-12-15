@@ -7,9 +7,9 @@ App(
     entry_point="wifi_rssi_finder_app",
     stack_size=4 * 1024,
     fap_category="GPIO",
-    fap_version="0.1",
+    fap_version="0.2",
     fap_icon="wifi_rssi_finder.png",
-    fap_description="Passive dual-band AP overview and RSSI search aid for the 5Ghost BW16 board",
+    fap_description="Passive dual-band AP overview, RSSI search aid and station overview for the 5Ghost BW16 board",
     fap_author="WiFi RSSI Finder contributors",
     # explicit list: keeps tests/ (host-only, has main()) out of the FAP
     sources=[
@@ -20,5 +20,8 @@ App(
         "session.c",
         "uart_client.c",
         "storage.c",
+        "sta_table.c",
+        "ui.c",
+        "views.c",
     ],
 )

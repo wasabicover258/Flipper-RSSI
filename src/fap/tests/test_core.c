@@ -9,6 +9,7 @@
 #include "../protocol.h"
 #include "../rssi_filter.h"
 #include "../session.h"
+#include "../sta_table.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -279,7 +280,7 @@ static void test_filter(void) {
 /* ---------------- session with mock board ---------------- */
 
 typedef struct {
-    char sent[32][48];
+    char sent[128][48];
     int n;
     int samples;
     int16_t last_raw;
@@ -287,7 +288,7 @@ typedef struct {
 
 static void mock_send(const char* cmd, void* ctx) {
     Mock* m = ctx;
-    if(m->n < 32) snprintf(m->sent[m->n++], 48, "%s", cmd);
+    if(m->n < 128) snprintf(m->sent[m->n++], 48, "%s", cmd);
 }
 static void mock_sample(const uint8_t b[6], uint16_t ch, int16_t raw, uint32_t t, void* ctx) {
     (void)b;
@@ -443,6 +444,208 @@ static void test_session_fast(void) {
     CHECK_STR(last_sent(&m), "LISTAP\n");
 }
 
+/* ---------------- stations ---------------- */
+
+static void test_sta_lines(void) {
+    WrfLine l;
+    CHECK(wrf_parse_line("STA2:02:53:49:4D:00:01|DA|D|-58|120|42|9000|120", &l) == WrfLineSta);
+    CHECK(l.u.sta.mac[0] == 0x02 && l.u.sta.mac[5] == 0x01);
+    CHECK(l.u.sta.flags == (WRF_STA_DATA_TX | WRF_STA_ASSOC));
+    CHECK(l.u.sta.last == WRF_STA_DATA_TX);
+    CHECK(l.u.sta.rssi == -58 && l.u.sta.rssi_age_ms == 120);
+    CHECK(l.u.sta.frames == 42 && l.u.sta.first_ago_ms == 9000 && l.u.sta.last_ago_ms == 120);
+    /* no RSSI: station only received */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|-|3|500|20\r", &l) == WrfLineSta);
+    CHECK(l.u.sta.rssi == WRF_RSSI_INVALID);
+    /* malformed variants */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|10|3|500|20", &l) == WrfLineMalformed); /* rssi/age mismatch */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|RX|R|-|-|3|500|20", &l) == WrfLineMalformed); /* bad letter */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|RR|R|-|-|3|500|20", &l) == WrfLineMalformed); /* repeated */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|D|-|-|3|500|20", &l) == WrfLineMalformed); /* last not in flags */
+    CHECK(wrf_parse_line("STA2:01:22:33:44:55:66|R|R|-|-|3|500|20", &l) == WrfLineMalformed); /* group address */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|-|3|20|500", &l) == WrfLineMalformed); /* last before first */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|-|0|500|20", &l) == WrfLineMalformed); /* zero frames */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|-|3|500", &l) == WrfLineMalformed); /* missing field */
+    CHECK(wrf_parse_line("STA2:12:22:33:44:55:66|R|R|-|-|3|500|20|9", &l) == WrfLineMalformed); /* extra field */
+    CHECK(wrf_parse_line("STAS:AA:BB:CC:DD:EE:03|149|4|900|120|0|5000", &l) == WrfLineStaStatus);
+    CHECK(l.u.sta_status.channel == 149 && l.u.sta_status.stations == 4 && l.u.sta_status.frames_bss == 120);
+    CHECK(wrf_parse_line("STAS:AA:BB:CC:DD:EE:03|0|4|900|120|0|5000", &l) == WrfLineMalformed);
+    CHECK(wrf_parse_line("STAS:END", &l) == WrfLineStaEnd);
+    /* the original firmware's station lines are not ours */
+    CHECK(wrf_parse_line("STA:0|AABBCCDDEEFF|-50|3", &l) == WrfLineUnknown);
+    CHECK(wrf_parse_line("STA:OK", &l) == WrfLineUnknown);
+    char b[48];
+    uint8_t m[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03};
+    CHECK(wrf_cmd_sta_start(b, sizeof(b), m, 149) > 0);
+    CHECK_STR(b, "STA_START AA:BB:CC:DD:EE:03 149\n");
+    CHECK(wrf_cmd_sta_start(b, 10, m, 149) == 0);
+}
+
+static WrfSta mksta(uint8_t last_byte, uint8_t flags, uint8_t last, int16_t rssi, uint32_t first_ago, uint32_t last_ago) {
+    WrfSta s;
+    memset(&s, 0, sizeof(s));
+    uint8_t m[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, last_byte};
+    memcpy(s.mac, m, 6);
+    s.flags = flags;
+    s.last = last;
+    s.rssi = rssi;
+    s.rssi_age_ms = 0;
+    s.frames = 1;
+    s.first_ago_ms = first_ago;
+    s.last_ago_ms = last_ago;
+    return s;
+}
+
+static void test_sta_table(void) {
+    static StaTable t;
+    sta_table_clear(&t);
+    WrfSta a = mksta(1, WRF_STA_DATA_TX, WRF_STA_DATA_TX, -60, 1000, 0);
+    CHECK(sta_table_upsert(&t, &a, 100000) == 0);
+    CHECK(t.e[0].first_ms == 99000 && t.e[0].last_ms == 100000);
+    CHECK(sta_assess(&t.e[0]) == StaAssocLikely);
+    CHECK(sta_rssi_fresh(&t.e[0], 100000));
+    CHECK(!sta_rssi_fresh(&t.e[0], 100000 + STA_RSSI_FRESH_MS + 1)); /* old value is not "current" */
+    /* update without RSSI keeps the older value and its time */
+    WrfSta a2 = mksta(1, WRF_STA_DATA_TX | WRF_STA_DATA_RX, WRF_STA_DATA_RX, WRF_RSSI_INVALID, 3000, 0);
+    CHECK(sta_table_upsert(&t, &a2, 102000) == 0);
+    CHECK(t.count == 1 && t.e[0].rssi == -60 && t.e[0].rssi_ms == 100000);
+    /* stable order: new stations append */
+    WrfSta b = mksta(2, WRF_STA_PROBE, WRF_STA_PROBE, -80, 0, 0);
+    CHECK(sta_table_upsert(&t, &b, 103000) == 1);
+    CHECK(sta_assess(&t.e[1]) == StaAssocUncertain);
+    WrfSta c = mksta(3, WRF_STA_ASSOC | WRF_STA_AUTH, WRF_STA_ASSOC, WRF_RSSI_INVALID, 0, 0);
+    CHECK(sta_table_upsert(&t, &c, 103000) == 2);
+    CHECK(sta_assess(&t.e[2]) == StaAssocJoin);
+    CHECK(t.e[2].rssi == WRF_RSSI_INVALID && !sta_rssi_fresh(&t.e[2], 103000));
+    WrfSta d = mksta(4, WRF_STA_DATA_TX | WRF_STA_LEAVE, WRF_STA_LEAVE, -70, 0, 0);
+    CHECK(sta_table_upsert(&t, &d, 103000) == 3);
+    CHECK(sta_assess(&t.e[3]) == StaAssocLeft); /* the last event wins over older data frames */
+    CHECK(sta_mac_is_random(t.e[0].mac));
+    uint8_t g[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
+    CHECK(!sta_mac_is_random(g));
+    char fl[7];
+    sta_flags_string(WRF_STA_DATA_TX | WRF_STA_LEAVE, fl);
+    CHECK_STR(fl, "DL");
+    sta_flags_string(0, fl);
+    CHECK_STR(fl, "-");
+    /* expiry keeps the order of the rest */
+    CHECK(sta_table_expire(&t, 99000 + STA_TABLE_MAX_AGE_MS + 3500) == 1); /* entry 0 was last seen at 102000 */
+    CHECK(t.count == 3 && t.e[0].mac[5] == 2 && t.e[2].mac[5] == 4);
+    /* full table */
+    sta_table_clear(&t);
+    for(uint8_t i = 0; i < STA_TABLE_MAX; i++) {
+        WrfSta x = mksta(i, WRF_STA_PROBE, WRF_STA_PROBE, -80, 0, 0);
+        CHECK(sta_table_upsert(&t, &x, 1000) == i);
+    }
+    WrfSta y = mksta(200, WRF_STA_PROBE, WRF_STA_PROBE, -80, 0, 0);
+    CHECK(sta_table_upsert(&t, &y, 1000) == -1 && t.dropped == 1);
+    WrfSta z = mksta(5, WRF_STA_DATA_TX, WRF_STA_DATA_TX, -50, 0, 0); /* known MAC still updates */
+    CHECK(sta_table_upsert(&t, &z, 1000) == 5);
+}
+
+static void test_session_stations(void) {
+    static Session s;
+    static Mock m;
+    memset(&m, 0, sizeof(m));
+    SessionConfig cfg;
+    session_default_config(&cfg);
+    session_init(&s, &cfg, mock_send, mock_sample, &m);
+
+    /* old own firmware (0.1.0) and original firmware: feature disabled */
+    session_probe(&s, 0);
+    session_on_line(&s, "IDENT:brand=WRF;fw=0.1.0;proto=2;feat=listap,rssi_track", 10);
+    session_start_scan(&s, 20);
+    feed_scan(&s, 100, -60);
+    CHECK(!session_sta_available(&s));
+    int n0 = m.n;
+    CHECK(session_sta_start(&s, 0, 200) == StaStartUnsupported);
+    CHECK(m.n == n0); /* nothing sent */
+    session_on_line(&s, "IDENT:brand=5GHOST;fw=2.9.0;proto=1;caps=DSEBHLICKP", 210);
+    CHECK(session_sta_start(&s, 0, 220) == StaStartUnsupported);
+
+    /* new firmware */
+    session_on_line(&s, "IDENT:brand=WRF;fw=0.2.0;proto=2;feat=listap,rssi_track,sta_scan", 300);
+    CHECK(session_sta_available(&s));
+    CHECK(session_sta_start(&s, 99, 310) == StaStartInvalid);
+    int idx = 0;
+    while(s.table.e[idx].ap.bssid[5] != 3) idx++;
+    CHECK(session_sta_start(&s, (uint16_t)idx, 400) == StaStartOk);
+    CHECK(s.state == SessionStations && s.sta_run == StaRunWaiting);
+    CHECK_STR(last_sent(&m), "STA_START AA:BB:CC:DD:EE:03 149\n");
+    /* station lines before the first status are ignored (could belong to an older run) */
+    session_on_line(&s, "STA2:02:53:49:4D:00:01|D|D|-58|0|1|0|0", 450);
+    CHECK(s.sta.count == 0);
+    /* status of another BSSID ignored */
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:99|149|1|10|1|0|900", 500);
+    CHECK(!s.sta_have_status);
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|0|10|0|0|1000", 1400);
+    CHECK(s.sta_run == StaRunActive && s.sta_have_status && s.sta.count == 0); /* empty result is a state */
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|2|80|30|0|2000", 2400);
+    session_on_line(&s, "STA2:02:53:49:4D:00:01|D|D|-58|100|20|1500|100", 2400);
+    session_on_line(&s, "STA2:02:53:49:4D:00:02|R|R|-|-|10|1500|200", 2400);
+    session_on_line(&s, "STA2:02:53:49:4D:00:03|P|Q|-|-|1|1500|200", 2400); /* malformed */
+    CHECK(s.sta.count == 2 && s.sta_bad_lines == 1);
+    CHECK(s.sta.e[0].last_ms == 2300 && s.sta.e[1].rssi == WRF_RSSI_INVALID);
+
+    /* keep-alive PING while the scan runs */
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|2|80|30|0|9000", 9400);
+    session_tick(&s, 400 + cfg.fast_keepalive_ms);
+    CHECK_STR(last_sent(&m), "PING\n");
+    /* board unplugged: no status -> NoResponse, table kept */
+    session_tick(&s, 9400 + cfg.sta_timeout_ms);
+    CHECK(s.sta_run == StaRunNoResponse && s.sta.count == 2);
+    /* comes back */
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|2|90|31|0|14000", 14000);
+    CHECK(s.sta_run == StaRunActive);
+    /* firmware ends on its own */
+    session_on_line(&s, "STAS:END", 15000);
+    CHECK(s.sta_run == StaRunEnded);
+    session_on_line(&s, "STAS:AA:BB:CC:DD:EE:03|149|2|90|31|0|15000", 15100);
+    CHECK(s.sta_run == StaRunEnded); /* stays ended */
+    int sent = m.n;
+    session_tick(&s, 15000 + cfg.fast_keepalive_ms + 1);
+    CHECK(m.n == sent); /* no PING after the end */
+
+    /* stop: STA_STOP, back to the list, results stay visible */
+    session_sta_stop(&s, 16000);
+    CHECK_STR(last_sent(&m), "STA_STOP\n");
+    CHECK(s.state == SessionApList && s.sta.count == 2);
+
+    /* rejected by the firmware */
+    CHECK(session_sta_start(&s, (uint16_t)idx, 17000) == StaStartOk);
+    CHECK(s.sta.count == 0);
+    session_on_line(&s, "ERR:STA_START:radio", 17100);
+    CHECK(s.sta_run == StaRunRejected);
+    session_stop(&s, 17200); /* generic stop also ends the station scan */
+    CHECK(s.state == SessionApList);
+
+    /* busy: a sweep is still running */
+    session_start_scan(&s, 18000);
+    CHECK(session_sta_start(&s, 0, 18100) == StaStartInvalid); /* scanning state */
+    session_stop(&s, 18200);
+    CHECK(s.state == SessionStopping);
+    s.state = SessionApList; /* GUI view: list shown while the sweep finishes */
+    CHECK(session_sta_start(&s, 0, 18300) == StaStartBusy);
+    feed_scan(&s, 19000, -60);
+
+    /* RSSI tracking still works after a station scan (regression) */
+    CHECK(session_sta_start(&s, (uint16_t)idx, 20000) == StaStartOk);
+    session_sta_stop(&s, 21000);
+    idx = 0;
+    while(s.table.e[idx].ap.bssid[5] != 3) idx++;
+    CHECK(session_track(&s, (uint16_t)idx, 22000));
+    CHECK(s.mode == TrackModeFast);
+    CHECK_STR(last_sent(&m), "RSSI_START AA:BB:CC:DD:EE:03 149\n");
+    session_on_line(&s, "RSSI:AA:BB:CC:DD:EE:03|149|-44|1", 22100);
+    CHECK(m.last_raw == -44);
+    session_stop(&s, 23000);
+
+    /* shutdown during a station scan stops it */
+    CHECK(session_sta_start(&s, (uint16_t)idx, 24000) == StaStartOk);
+    session_shutdown(&s);
+    CHECK(m.n >= 2 && strcmp(m.sent[m.n - 2], "STA_STOP\n") == 0);
+}
+
 int main(void) {
     test_mac();
     test_ident();
@@ -452,6 +655,9 @@ int main(void) {
     test_filter();
     test_session_compat();
     test_session_fast();
+    test_sta_lines();
+    test_sta_table();
+    test_session_stations();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

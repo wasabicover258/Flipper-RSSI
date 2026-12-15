@@ -19,6 +19,8 @@ const st = {
   scanning: false,
   scanTimer: null,
   track: null,
+  feat: [],
+  sta: null,
   pingTimer: null,
 };
 
@@ -255,6 +257,8 @@ function onLine(line) {
   if (line.startsWith("IDENT:")) {
     const kv = Object.fromEntries(line.slice(6).split(";").map((p) => p.split("=")).filter((p) => p.length === 2));
     const own = kv.brand === "WRF";
+    st.feat = own && kv.feat ? kv.feat.split(",") : [];
+    if (st.aps.length) renderAps();
     setStatus($("ident"), "Board: " + (kv.brand || "?") + ", Firmware " + (kv.fw || "?") + ", Protokoll " + (kv.proto || "?") +
       (own ? " – WRF-Firmware läuft" : " – fremde Firmware (z. B. Original); RSSI-Verfolgung nur mit WRF"), own ? "ok" : "");
   } else if (line.startsWith("AP:") || line.startsWith("AP2:")) {
@@ -269,6 +273,13 @@ function onLine(line) {
         st.aps.filter((a) => a.ch > 14).length + " × 5 GHz)", "ok");
     } else setStatus($("ident"), "Scan fehlgeschlagen: " + line, "err");
     updateButtons();
+  } else if (line === "STAS:END") {
+    if (st.sta) $("sta-status").textContent = "Beendet vom Board (Stopp oder 60 s ohne Befehl).";
+    stopStations(false);
+  } else if (line.startsWith("STAS:")) {
+    onStaStatus(line.slice(5).split("|"));
+  } else if (line.startsWith("STA2:")) {
+    onSta(line.slice(5).split("|"));
   } else if (line.startsWith("RSSI:") && line !== "RSSI:END") {
     onRssi(line.slice(5).split("|"));
   } else if (line === "RSSI:END") {
@@ -277,6 +288,10 @@ function onLine(line) {
   } else if (line.startsWith("ERR:")) {
     setStatus($("ident"), "Board meldet: " + line, "err");
     if (line.startsWith("ERR:RSSI_START")) stopTracking(false);
+    if (line.startsWith("ERR:STA_START")) {
+      if (st.sta) $("sta-status").textContent = "Abgelehnt: " + line;
+      stopStations(false);
+    }
   }
 }
 
@@ -298,6 +313,12 @@ function renderAps() {
     b.textContent = "Verfolgen";
     b.addEventListener("click", () => startTracking(ap));
     td.appendChild(b);
+    if (st.feat.includes("sta_scan")) {
+      const b2 = document.createElement("button");
+      b2.textContent = "Stationen";
+      b2.addEventListener("click", () => startStations(ap));
+      td.appendChild(b2);
+    }
     tr.appendChild(td);
     tb.appendChild(tr);
   });
@@ -306,6 +327,8 @@ function renderAps() {
 }
 
 function startTracking(ap) {
+  stopStations(true);
+  $("sta").hidden = true;
   stopTracking(true);
   st.track = { ap, vals: [], prevAvg: null, count: 0, t0: Date.now() };
   $("track").hidden = false;
@@ -317,6 +340,95 @@ function startTracking(ap) {
   $("track-rate").textContent = "warte auf Werte";
   send("RSSI_START " + ap.bssid + " " + ap.ch);
   st.pingTimer = setInterval(() => send("PING"), 10000); // keeps the stream alive (firmware ends it after 60 s silence)
+}
+
+// ---- passive station overview (WRF firmware >= 0.2.0, feature "sta_scan")
+const STA_FRESH_MS = 10000;
+
+function staAssess(flags, last) {
+  if (last === "L") return "Abmeldung gesehen";
+  if (flags.includes("D") || flags.includes("R")) return "wahrsch. zugeordnet";
+  if (flags.includes("A") || flags.includes("U")) return "Anmeldung gesehen";
+  return "nur beobachtet";
+}
+
+function startStations(ap) {
+  stopTracking(true);
+  $("track").hidden = true;
+  stopStations(true);
+  st.sta = { ap, rows: new Map(), status: null, t0: Date.now() };
+  $("sta").hidden = false;
+  $("sta-name").textContent = ap.ssid || "‹versteckt›";
+  $("sta-bssid").textContent = ap.bssid;
+  $("sta-ch").textContent = String(ap.ch);
+  $("sta-status").textContent = "startet …";
+  $("sta-table").querySelector("tbody").textContent = "";
+  send("STA_START " + ap.bssid + " " + ap.ch);
+  st.pingTimer = setInterval(() => send("PING"), 10000);
+  st.staTimer = setTimeout(function check() {
+    if (!st.sta) return;
+    const silent = Date.now() - (st.sta.statusAt || st.sta.t0);
+    if (silent > 4000) $("sta-status").textContent = "Keine Antwort vom Board seit " + Math.round(silent / 1000) + " s.";
+    st.staTimer = setTimeout(check, 1000);
+  }, 1000);
+}
+
+function stopStations(sendStop) {
+  if (st.sta && sendStop) {
+    send("STA_STOP");
+    $("sta-status").textContent = "Gestoppt. " + $("sta-status").textContent;
+  }
+  if (st.sta) {
+    clearInterval(st.pingTimer);
+    st.pingTimer = null;
+    clearTimeout(st.staTimer);
+  }
+  st.sta = null;
+}
+
+function onStaStatus(p) {
+  const s = st.sta;
+  if (!s || p.length !== 7 || p[0].toUpperCase() !== s.ap.bssid) return;
+  s.status = p;
+  s.statusAt = Date.now();
+  const full = parseInt(p[5], 10) > 0 ? " · Tabelle voll, ältere Einträge verdrängt" : "";
+  $("sta-status").textContent = p[2] + " Stationen gesehen · " + p[4] + " Frames dieser BSSID · läuft seit " +
+    Math.round(parseInt(p[6], 10) / 1000) + " s" + full;
+}
+
+function onSta(p) {
+  const s = st.sta;
+  if (!s || !s.status || p.length !== 8 || !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(p[0])) return;
+  const row = { mac: p[0].toUpperCase(), flags: p[1], last: p[2], rssi: p[3], rssiAge: p[4], frames: p[5], lastAgo: p[7],
+    at: Date.now() };
+  const old = s.rows.get(row.mac);
+  if (row.rssi === "-" && old && old.rssi !== "-") {
+    row.rssi = old.rssi; // keep the last valid value, its age keeps growing
+    row.rssiAge = String(parseInt(old.rssiAge, 10) + (row.at - old.at));
+  }
+  s.rows.set(row.mac, row);
+  renderStations();
+}
+
+function renderStations() {
+  const tb = $("sta-table").querySelector("tbody");
+  tb.textContent = "";
+  for (const r of st.sta.rows.values()) {
+    const tr = document.createElement("tr");
+    const random = (parseInt(r.mac.slice(0, 2), 16) & 2) !== 0 ? " (zufällig)" : "";
+    let rssi = "–";
+    if (r.rssi !== "-") rssi = parseInt(r.rssiAge, 10) <= STA_FRESH_MS ? r.rssi : "alt " + r.rssi;
+    const cells = [r.mac + random, staAssess(r.flags, r.last), r.flags + " (zuletzt " + r.last + ")", rssi,
+      "vor " + Math.round(parseInt(r.lastAgo, 10) / 1000) + " s", r.frames];
+    cells.forEach((c, i) => {
+      const td = document.createElement("td");
+      td.textContent = c; // values from the serial port: never innerHTML
+      if (i === 0) td.className = "mono";
+      if (i >= 3) td.className = "r";
+      tr.appendChild(td);
+    });
+    tb.appendChild(tr);
+  }
 }
 
 function stopTracking(sendStop) {
@@ -391,7 +503,9 @@ async function init() {
   $("btn-scan").addEventListener("click", () => {
     st.aps = [];
     stopTracking(true);
+    stopStations(true);
     $("track").hidden = true;
+    $("sta").hidden = true;
     st.scanning = true;
     setStatus($("ident"), "Scanne 2,4 + 5 GHz …");
     send("LISTAP");
@@ -404,6 +518,7 @@ async function init() {
   });
   $("btn-stop").addEventListener("click", () => {
     stopTracking(true);
+    stopStations(true);
     send("STOP");
     st.scanning = false;
     clearTimeout(st.scanTimer);

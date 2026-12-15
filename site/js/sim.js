@@ -1,7 +1,8 @@
 // Simulated RTL8720DN for tests and the ?sim=1 demo mode. It follows the protocol as the
 // published Realtek upload tool expects it (see amebad.js); it is NOT a model of real silicon
 // timing and proves nothing about real hardware. It records every erase and write.
-// After a reset into normal mode it answers like the WRF firmware (HELLO, LISTAP, RSSI_*).
+// After a reset into normal mode it answers like the WRF firmware (HELLO, LISTAP, RSSI_*, STA_*).
+// Station data are SYNTHETIC: MACs 02:53:49:4D:00:xx ("SIM", locally administered).
 // SPDX-License-Identifier: MIT
 
 import { ByteQueue } from "./transport.js";
@@ -9,6 +10,33 @@ import { checksum8, checksum32, SYNC, ACK } from "./amebad.js";
 
 const FLASH_SIZE = 4 * 1024 * 1024;
 const NAK_ERR = 0xee; // error byte the simulator sends for anything unexpected
+export const SIM_FW = "0.2.0";
+const SIM_FEAT = "listap,rssi_track,sta_scan";
+
+// Synthetic stations for STA_START: [mac suffix, appears after s, flags, last event, rssi or null, frames/s]
+const SIM_STATIONS = [
+  ["01", 1, "DR", "D", -55, 6],
+  ["02", 2, "R", "R", null, 2],
+  ["03", 3, "P", "P", -82, 0.2],
+  ["04", 4, "AU", "A", -70, 1],
+];
+
+// One STA2 line for a synthetic station at ms since start (same field rules as the firmware).
+export function simStationLine(s, ms) {
+  const [suffix, appear, flags0, last0, rssi0, rate] = s;
+  const first = ms - appear * 1000;
+  let flags = flags0, last = last0, rssi = rssi0;
+  if (suffix === "04" && first > 8000) {
+    flags = "DAUL"; // associated, sent data, then a deauth was seen
+    last = "L";
+  }
+  const frames = Math.max(1, Math.floor((first / 1000) * rate) + 1);
+  const lastAgo = Math.min(first, rate >= 1 ? 200 : first % 5000);
+  const r = rssi === null ? "-" : String(Math.round(rssi + 3 * Math.sin(ms / 3000)));
+  const age = rssi === null ? "-" : String(lastAgo);
+  return "STA2:02:53:49:4D:00:" + suffix + "|" + flags + "|" + last + "|" + r + "|" + age + "|" + frames + "|" + first +
+    "|" + lastAgo + "\n";
+}
 
 export class SimDevice {
   constructor({ idleSyncMs = 150, faults = {} } = {}) {
@@ -32,7 +60,7 @@ export class SimDevice {
     this.expectSeq = 1;
     this.lastActivity = Date.now();
     this.timer = setInterval(() => this._idle(), Math.max(10, Math.floor(this.idleSyncMs / 3)));
-    this.app = { line: "", tracking: null, timers: [] };
+    this.app = { line: "", tracking: null, stations: null, timers: [] };
     this.loaderLoaded = false;
   }
 
@@ -66,13 +94,14 @@ export class SimDevice {
     this.expectSeq = 1;
     this.loaderLoaded = false;
     this.app.tracking = null;
+    this.app.stations = null;
     if (downloadStrap) {
       this.mode = "rom";
       this._send(Array.from("\r\n#Flash Download start\r\n", (c) => c.charCodeAt(0)));
       this.lastActivity = Date.now();
     } else {
       this.mode = "app";
-      this._sendText("\n# WRF firmware 0.1.0 ready, radio=ok (SIMULATOR)\n");
+      this._sendText("\n# WRF firmware " + SIM_FW + " ready, radio=ok (SIMULATOR)\n");
     }
   }
 
@@ -180,6 +209,13 @@ export class SimDevice {
     }
   }
 
+  _endStations() {
+    if (this.app.stations) {
+      this.app.stations = null;
+      this._sendText("STAS:END\n");
+    }
+  }
+
   _appLine(cmd) {
     const parts = cmd.split(/\s+/);
     const aps = [
@@ -191,13 +227,14 @@ export class SimDevice {
     ];
     switch (parts[0]) {
       case "HELLO":
-        return this._sendText("IDENT:brand=WRF;fw=0.1.0;proto=2;feat=listap,rssi_track\n");
+        return this._sendText("IDENT:brand=WRF;fw=" + SIM_FW + ";proto=2;feat=" + SIM_FEAT + "\n");
       case "CAPS":
-        return this._sendText("CAPS:listap,rssi_track\n");
+        return this._sendText("CAPS:" + SIM_FEAT + "\n");
       case "PING":
         return this._sendText("PONG\n");
       case "STOP":
         this.app.tracking = null;
+        this.app.stations = null;
         return;
       case "LISTAP":
         this.app.timers.push(setTimeout(() => {
@@ -210,6 +247,7 @@ export class SimDevice {
         if (parts.length !== 3) return this._sendText("ERR:CMD:args\n");
         const t0 = Date.now();
         const tr = { bssid: parts[1].toUpperCase(), ch: parts[2] };
+        this._endStations();
         this.app.tracking = tr;
         const tick = () => {
           if (this.app.tracking !== tr) return;
@@ -221,6 +259,29 @@ export class SimDevice {
         this.app.timers.push(setTimeout(tick, 500));
         return;
       }
+      case "STA_START": {
+        if (parts.length !== 3 || !/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(parts[1])) return this._sendText("ERR:CMD:args\n");
+        this.app.tracking = null;
+        this._endStations();
+        const t0 = Date.now();
+        const job = { bssid: parts[1].toUpperCase(), ch: parts[2] };
+        this.app.stations = job;
+        const tick = () => {
+          if (this.app.stations !== job) return;
+          const ms = Date.now() - t0;
+          const seen = SIM_STATIONS.filter((s) => ms >= s[1] * 1000);
+          let out = "STAS:" + job.bssid + "|" + job.ch + "|" + seen.length + "|" + Math.floor(ms / 7) + "|" +
+            Math.floor(ms / 40) + "|0|" + ms + "\n";
+          seen.forEach((s) => (out += simStationLine(s, ms)));
+          this._sendText(out);
+          this.app.timers.push(setTimeout(tick, 1000));
+        };
+        this.app.timers.push(setTimeout(tick, 1000));
+        return;
+      }
+      case "STA_STOP":
+        this._endStations();
+        return;
       case "RSSI_STOP":
         if (this.app.tracking) {
           this.app.tracking = null;

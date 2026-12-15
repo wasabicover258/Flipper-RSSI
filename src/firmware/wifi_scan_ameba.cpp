@@ -7,6 +7,9 @@
  *   wifi_set_promisc(level, cb, 1)    .../api/wifi/wifi_conf.h:850
  *   wifi_set_channel(ch)              .../api/wifi/wifi_conf.h:422
  *   ieee80211_frame_info_t::rssi      .../wlan/realtek/include/wifi_structures.h:211-224
+ *   RTW_PROMISC_ENABLE_2              "Fetch all 802.11 packets", wifi_constants.h:553
+ * Station observation reads only the 802.11 header (sta_track.c), same field offsets as Realtek's
+ * promisc_callback_all() (wifi_promisc.c:388-433). Payloads are never stored or forwarded.
  * Usage pattern follows Realtek's own example promisc_test_all() in api/wifi/wifi_promisc.c:437-502;
  * switching via wifi_on(RTW_MODE_PROMISC) is what the SDK's wifi_enter_promisc_mode() does (wifi_conf.c:3203).
  * No transmit power, country/region or MAC changes are made.
@@ -27,6 +30,7 @@ extern "C" {
 #include <osdep_service.h>
 
 #include "beacon_parse.h"
+#include "sta_track.h"
 #include "config.h"
 #include "wifi_scan.h"
 }
@@ -40,7 +44,7 @@ static const uint8_t CHANNELS[] = {1,   2,   3,   4,   5,   6,   7,   8,   9,   
 #define N_CHANNELS (sizeof(CHANNELS) / sizeof(CHANNELS[0]))
 #define DWELL_MS   280u
 
-typedef enum { RadioOff = 0, RadioIdle, RadioScanning, RadioTracking } RadioState;
+typedef enum { RadioOff = 0, RadioIdle, RadioScanning, RadioTracking, RadioStations } RadioState;
 
 static volatile RadioState g_state = RadioOff;
 static volatile uint16_t g_cur_channel = 0;
@@ -59,6 +63,9 @@ static uint16_t g_ch_rejected = 0; /* channels wifi_set_channel refused in the l
 static uint8_t g_track[6];
 static volatile int32_t g_rssi_sum = 0;
 static volatile uint16_t g_rssi_n = 0;
+
+/* station observation; written from the RTW thread, copied by loop() once per second */
+static StaTrack g_sta;
 
 static _lock g_lock;
 
@@ -108,6 +115,11 @@ static void promisc_cb(unsigned char* buf, unsigned int len, void* userdata) {
         } else {
             g_ap_dropped++;
         }
+        rtw_exit_critical(&g_lock, &irq);
+    } else if(g_state == RadioStations) {
+        uint32_t now = millis(); /* ISR/thread safe, wiring.c:76 */
+        rtw_enter_critical(&g_lock, &irq);
+        sta_track_frame(&g_sta, buf, len, info->rssi, now);
         rtw_exit_critical(&g_lock, &irq);
     } else if(g_state == RadioTracking) {
         uint8_t ta[6];
@@ -225,6 +237,42 @@ extern "C" bool wifi_rssi_read(int16_t* rssi) {
     if(n == 0) return false;
     *rssi = (int16_t)(sum / (int32_t)n);
     return true;
+}
+
+extern "C" bool wifi_sta_start(const uint8_t bssid[6], uint16_t channel) {
+    if(!radio_on()) return false;
+    _irqL irq;
+    rtw_enter_critical(&g_lock, &irq);
+    sta_track_init(&g_sta, bssid);
+    rtw_exit_critical(&g_lock, &irq);
+    g_state = RadioStations;
+    if(wifi_set_promisc(RTW_PROMISC_ENABLE_2, promisc_cb, 1) < 0) {
+        g_state = RadioIdle;
+        return false;
+    }
+    if(!tune(channel)) { /* one fixed channel: the AP's; never listen elsewhere */
+        wifi_set_promisc(RTW_PROMISC_DISABLE, NULL, 0);
+        g_state = RadioIdle;
+        return false;
+    }
+    return true;
+}
+
+extern "C" bool wifi_sta_snapshot(StaTrack* out, uint32_t now_ms) {
+    if(g_state != RadioStations) return false;
+    _irqL irq;
+    rtw_enter_critical(&g_lock, &irq);
+    sta_track_expire(&g_sta, now_ms);
+    *out = g_sta;
+    for(uint16_t i = 0; i < g_sta.count; i++)
+        g_sta.e[i].dirty = false;
+    rtw_exit_critical(&g_lock, &irq);
+    return true;
+}
+
+extern "C" void wifi_sta_stop(void) {
+    wifi_set_promisc(RTW_PROMISC_DISABLE, NULL, 0);
+    if(g_state != RadioOff) g_state = RadioIdle;
 }
 
 extern "C" void wifi_rssi_stop(void) {

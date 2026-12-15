@@ -18,6 +18,7 @@ void session_default_config(SessionConfig* c) {
     c->track_interval_ms = 0; /* LISTAP itself already takes ~10.6 s */
     c->fast_watchdog_ms = 3000;
     c->fast_keepalive_ms = 10000;
+    c->sta_timeout_ms = 4000; /* firmware reports once per second */
     c->max_timeouts = 3;
     c->filter_window = 5;
     c->filter_mode = RssiModeMedian;
@@ -61,6 +62,40 @@ static void record(Session* s, int16_t raw, uint32_t now) {
 
 bool session_fast_mode_available(const Session* s) {
     return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "rssi_track");
+}
+
+bool session_sta_available(const Session* s) {
+    return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "sta_scan");
+}
+
+StaStartResult session_sta_start(Session* s, uint16_t idx, uint32_t now) {
+    if(!session_sta_available(s)) return StaStartUnsupported;
+    if(idx >= s->table.count || (s->state != SessionApList && s->state != SessionIdle)) return StaStartInvalid;
+    if(s->sweep_in_flight) return StaStartBusy;
+    const WrfAp* ap = &s->table.e[idx].ap;
+    char cmd[48];
+    if(!wrf_cmd_sta_start(cmd, sizeof(cmd), ap->bssid, ap->channel)) return StaStartInvalid;
+    memcpy(s->sta_bssid, ap->bssid, 6);
+    s->sta_channel = ap->channel;
+    sta_table_clear(&s->sta);
+    memset(&s->sta_status, 0, sizeof(s->sta_status));
+    s->sta_have_status = false;
+    s->sta_run = StaRunWaiting;
+    s->sta_started_ms = now;
+    s->sta_status_ms = now;
+    s->sta_ping_ms = now;
+    s->sta_bad_lines = 0;
+    s->error[0] = '\0';
+    s->state = SessionStations;
+    tx(s, cmd);
+    return StaStartOk;
+}
+
+void session_sta_stop(Session* s, uint32_t now) {
+    (void)now;
+    if(s->state != SessionStations) return;
+    tx(s, "STA_STOP\n");
+    s->state = SessionApList;
 }
 
 void session_probe(Session* s, uint32_t now) {
@@ -113,7 +148,10 @@ bool session_track(Session* s, uint16_t idx, uint32_t now) {
 }
 
 void session_stop(Session* s, uint32_t now) {
-    (void)now;
+    if(s->state == SessionStations) {
+        session_sta_stop(s, now);
+        return;
+    }
     if(s->state == SessionTracking && s->mode == TrackModeFast) {
         tx(s, "RSSI_STOP\n");
         s->mode = TrackModeCompat;
@@ -127,6 +165,7 @@ void session_stop(Session* s, uint32_t now) {
 
 void session_shutdown(Session* s) {
     if(s->state == SessionTracking && s->mode == TrackModeFast) tx(s, "RSSI_STOP\n");
+    if(s->state == SessionStations) tx(s, "STA_STOP\n");
     /* STOP is the documented "end current operation" command of the original firmware. */
     tx(s, "STOP\n");
     s->sweep_in_flight = false;
@@ -209,8 +248,24 @@ void session_on_line(Session* s, const char* line, uint32_t now) {
             s->next_sweep_ms = now;
         }
         break;
+    case WrfLineStaStatus:
+        if(s->state == SessionStations && memcmp(l.u.sta_status.bssid, s->sta_bssid, 6) == 0 &&
+           s->sta_run != StaRunEnded && s->sta_run != StaRunRejected) {
+            s->sta_status = l.u.sta_status;
+            s->sta_have_status = true;
+            s->sta_status_ms = now;
+            s->sta_run = StaRunActive;
+        }
+        break;
+    case WrfLineSta:
+        if(s->state == SessionStations && s->sta_have_status) sta_table_upsert(&s->sta, &l.u.sta, now);
+        break;
+    case WrfLineStaEnd:
+        if(s->state == SessionStations) s->sta_run = StaRunEnded;
+        break;
     case WrfLineError:
         snprintf(s->last_fw_error, sizeof(s->last_fw_error), "%s", l.u.error);
+        if(s->state == SessionStations && strncmp(l.u.error, "STA_START:", 10) == 0) s->sta_run = StaRunRejected;
         if(s->state == SessionTracking && s->mode == TrackModeFast) {
             s->mode = TrackModeCompat; /* RSSI_START rejected: fall back */
             s->next_sweep_ms = now;
@@ -218,6 +273,8 @@ void session_on_line(Session* s, const char* line, uint32_t now) {
         break;
     case WrfLineMalformed:
         s->malformed_lines++;
+        if(s->state == SessionStations && (strncmp(line, "STA2:", 5) == 0 || strncmp(line, "STAS:", 5) == 0))
+            s->sta_bad_lines++;
         break;
     case WrfLineApExt:
     case WrfLinePong:
@@ -250,6 +307,19 @@ void session_tick(Session* s, uint32_t now) {
             return;
         }
         sweep_finished(s, now, false);
+    }
+
+    if(s->state == SessionStations) {
+        sta_table_expire(&s->sta, now);
+        if((s->sta_run == StaRunActive || s->sta_run == StaRunWaiting || s->sta_run == StaRunNoResponse) &&
+           now - s->sta_status_ms >= s->cfg.sta_timeout_ms) {
+            s->sta_run = StaRunNoResponse;
+        }
+        if(s->sta_run != StaRunEnded && s->sta_run != StaRunRejected && now - s->sta_ping_ms >= s->cfg.fast_keepalive_ms) {
+            s->sta_ping_ms = now; /* firmware ends the observation after 60 s without any command */
+            tx(s, "PING\n");
+        }
+        return;
     }
 
     if(s->state == SessionTracking) {
@@ -295,6 +365,8 @@ const char* session_state_name(SessionState st) {
         return "STOPPING";
     case SessionError:
         return "ERROR";
+    case SessionStations:
+        return "STATIONS";
     }
     return "?";
 }

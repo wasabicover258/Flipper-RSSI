@@ -8,10 +8,12 @@ import { dirname, join } from "node:path";
 import {
   AmebaDFlasher, REGIONS, checksum32, buildErase, buildVerify, buildPacket, checksum8, validateImages,
 } from "../site/js/amebad.js";
-import { SimDevice, SimTransport } from "../site/js/sim.js";
+import { SimDevice, SimTransport, SIM_FW } from "../site/js/sim.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const fw = (n) => new Uint8Array(readFileSync(join(root, "dist", "firmware", "wrf_bw16-0.1.0-" + n)));
+// firmware version: single source is src/firmware/config.h
+const FW_VERSION = readFileSync(join(root, "src", "firmware", "config.h"), "utf8").match(/WRF_FW_VERSION\s+"([^"]+)"/)[1];
+const fw = (n) => new Uint8Array(readFileSync(join(root, "dist", "firmware", "wrf_bw16-" + FW_VERSION + "-" + n)));
 const images = REGIONS.map((r) => ({ data: fw(r.name) }));
 const loader = fw("imgtool_flashloader_amebad.bin");
 
@@ -108,6 +110,36 @@ async function run(faults, opts = {}) {
   const { dev, err } = await run({}, { autoMode: false });
   check(err && /Keine Antwort|Download-Modus/.test(err.message), "no download mode -> error");
   check(dev.erases.length === 0, "nothing erased without download mode");
+}
+
+// --- 6. demo firmware in the simulator: same version as config.h, station lines follow the protocol
+{
+  check(SIM_FW === FW_VERSION, "simulator version matches config.h (" + SIM_FW + " / " + FW_VERSION + ")");
+  const dev = new SimDevice({ idleSyncMs: 60 });
+  const t = new SimTransport(dev);
+  let text = "";
+  t.onData((b) => (text += String.fromCharCode(...b)));
+  const cmd = (s) => dev.write(Uint8Array.from(s + "\n", (c) => c.charCodeAt(0)));
+  cmd("HELLO");
+  cmd("STA_START 02:11:22:33:44:02 44");
+  await new Promise((r) => setTimeout(r, 5600));
+  cmd("STA_STOP");
+  await new Promise((r) => setTimeout(r, 50));
+  dev.stop();
+  const lines = text.split("\n");
+  check(lines.some((l) => /^IDENT:.*fw=/.test(l) && l.includes("sta_scan")), "IDENT announces sta_scan");
+  const stas = lines.filter((l) => l.startsWith("STAS:") && l !== "STAS:END");
+  check(stas.length >= 4 && stas.every((l) => /^STAS:02:11:22:33:44:02\|44\|\d+\|\d+\|\d+\|\d+\|\d+$/.test(l)), "STAS lines well formed");
+  const sta2 = lines.filter((l) => l.startsWith("STA2:"));
+  const ok = (l) => {
+    const p = l.slice(5).split("|");
+    if (p.length !== 8 || !/^02:53:49:4D:00:0\d$/.test(p[0])) return false; // synthetic SIM MACs only
+    if (!/^[DRAUPL]+$/.test(p[1]) || !p[1].includes(p[2])) return false;
+    if ((p[3] === "-") !== (p[4] === "-")) return false;
+    return parseInt(p[5], 10) > 0 && parseInt(p[7], 10) <= parseInt(p[6], 10);
+  };
+  check(sta2.length > 0 && sta2.every(ok), "STA2 lines follow the field rules (" + sta2.filter((l) => !ok(l)).join(" ; ") + ")");
+  check(lines.filter((l) => l === "STAS:END").length === 1, "STA_STOP ends with exactly one STAS:END");
 }
 
 console.log(pass + " passed, " + fail + " failed");

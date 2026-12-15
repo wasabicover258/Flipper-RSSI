@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#define WRF_FW_VERSION "0.1.0"
+#define WRF_FW_VERSION "0.2.0"
 #define WRF_PROTO_VERSION 2
 #define WRF_BRAND "WRF"
 
@@ -18,5 +18,7 @@
 #define FW_RSSI_PERIOD_MS    500u /* one RSSI line per period while tracking */
 #define FW_RSSI_MAX_IDLE_MS  60000u /* tracking stops itself without any command (RSSI:END) */
 #define FW_MAX_APS           64u
+#define FW_STA_PERIOD_MS     1000u /* station scan: one STAS: status line (+ changed STA2: lines) per period */
+#define WRF_FEATURES         "listap,rssi_track,sta_scan"
 
 /* No transmit power or regulatory region changes are made by this firmware. */

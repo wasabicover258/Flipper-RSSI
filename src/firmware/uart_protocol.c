@@ -124,12 +124,16 @@ FwCommand fw_parse_command(const char* line) {
             c.type = FwCmdListAp;
             c.rounds = (uint8_t)r;
         }
-    } else if(tok_is(tok[0], len[0], "RSSI_START")) {
+    } else if(tok_is(tok[0], len[0], "STA_STOP")) {
+        c.type = n == 1 ? FwCmdStaStop : FwCmdBadArgs;
+    } else if(tok_is(tok[0], len[0], "RSSI_START") || tok_is(tok[0], len[0], "STA_START")) {
         unsigned ch;
-        if(n != 3 || !parse_mac(tok[1], len[1], c.bssid) || !parse_uint(tok[2], len[2], 196, &ch) || ch < 1) {
+        bool sta = tok_is(tok[0], len[0], "STA_START");
+        if(n != 3 || !parse_mac(tok[1], len[1], c.bssid) || !parse_uint(tok[2], len[2], 196, &ch) || ch < 1 ||
+           (sta && (c.bssid[0] & 1u))) { /* a BSSID is never a group address */
             c.type = FwCmdBadArgs;
         } else {
-            c.type = FwCmdRssiStart;
+            c.type = sta ? FwCmdStaStart : FwCmdRssiStart;
             c.channel = (uint16_t)ch;
         }
     } else {
@@ -145,13 +149,13 @@ static size_t finish(int n, size_t size) {
 
 size_t fw_fmt_ident(char* out, size_t size) {
     return finish(
-        snprintf(out, size, "IDENT:brand=%s;fw=%s;proto=%d;feat=listap,rssi_track\n", WRF_BRAND, WRF_FW_VERSION,
-                 WRF_PROTO_VERSION),
+        snprintf(out, size, "IDENT:brand=%s;fw=%s;proto=%d;feat=%s\n", WRF_BRAND, WRF_FW_VERSION, WRF_PROTO_VERSION,
+                 WRF_FEATURES),
         size);
 }
 
 size_t fw_fmt_caps(char* out, size_t size) {
-    return finish(snprintf(out, size, "CAPS:listap,rssi_track\n"), size);
+    return finish(snprintf(out, size, "CAPS:%s\n", WRF_FEATURES), size);
 }
 
 static void fmt_mac(const uint8_t m[6], char s[18]) {
@@ -193,6 +197,31 @@ size_t fw_fmt_rssi(char* out, size_t size, const uint8_t bssid[6], uint16_t ch, 
     fmt_mac(bssid, mac);
     if(!valid) return finish(snprintf(out, size, "RSSI:%s|%u|-|%lu\n", mac, ch, (unsigned long)ms), size);
     return finish(snprintf(out, size, "RSSI:%s|%u|%d|%lu\n", mac, ch, rssi, (unsigned long)ms), size);
+}
+
+size_t fw_fmt_sta_status(char* out, size_t size, const StaTrack* t, uint16_t ch, uint32_t elapsed_ms) {
+    char mac[18];
+    fmt_mac(t->bssid, mac);
+    return finish(snprintf(out, size, "STAS:%s|%u|%u|%lu|%lu|%lu|%lu\n", mac, ch, t->count, (unsigned long)t->frames_all,
+                           (unsigned long)t->frames_bss, (unsigned long)t->full_drops, (unsigned long)elapsed_ms),
+                  size);
+}
+
+size_t fw_fmt_sta(char* out, size_t size, const StaEntry* e, uint32_t now) {
+    char mac[18], fl[7], rssi[8], rage[12];
+    fmt_mac(e->mac, mac);
+    sta_ev_string(e->flags, fl);
+    if(e->rssi_valid) {
+        snprintf(rssi, sizeof(rssi), "%d", e->rssi);
+        snprintf(rage, sizeof(rage), "%lu", (unsigned long)(now - e->rssi_ms));
+    } else {
+        snprintf(rssi, sizeof(rssi), "-");
+        snprintf(rage, sizeof(rage), "-");
+    }
+    return finish(snprintf(out, size, "STA2:%s|%s|%c|%s|%s|%lu|%lu|%lu\n", mac, fl, sta_ev_letter(e->last), rssi, rage,
+                           (unsigned long)e->frames, (unsigned long)(now - e->first_ms),
+                           (unsigned long)(now - e->last_ms)),
+                  size);
 }
 
 size_t fw_fmt_err(char* out, size_t size, const char* verb, const char* code) {

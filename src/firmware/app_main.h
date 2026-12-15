@@ -3,6 +3,7 @@
  *
  *   IDLE --LISTAP--> SCANNING --done/timeout/STOP--> IDLE
  *   IDLE --RSSI_START--> TRACKING --RSSI_STOP/STOP/idle timeout--> IDLE
+ *   IDLE --STA_START--> STATIONS --STA_STOP/STOP/idle timeout--> IDLE (STAS:END)
  *
  * The platform layer feeds received bytes and calls fw_app_poll() from its main loop.
  * Output goes through the emit callback (one complete line per call).
@@ -22,6 +23,7 @@ typedef enum {
     FwStateIdle = 0,
     FwStateScanning,
     FwStateTracking,
+    FwStateStations,
 } FwState;
 
 typedef struct {
@@ -34,6 +36,9 @@ typedef struct {
     uint16_t track_channel;
     uint32_t track_last_emit_ms;
     uint32_t track_last_cmd_ms;
+    uint32_t sta_started_ms;
+    uint32_t sta_last_emit_ms;
+    StaTrack sta_snap; /* copy of the radio's station table, formatted in fw_app_poll */
 } FwApp;
 
 void fw_app_init(FwApp* app, FwEmitFn emit, void* ctx);

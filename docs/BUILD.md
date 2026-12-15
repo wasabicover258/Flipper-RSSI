@@ -14,8 +14,9 @@ python -m ufbt update          # einmalig: SDK des Release-Kanals (getestet: 1.5
 python -m ufbt                 # Ergebnis: src\fap\dist\wifi_rssi_finder.fap
 ```
 
-Getesteter Build (15.12.2026): SDK 1.5.1, `APPCHK Target: 7, API: 88.2`, keine gesperrten Symbole,
-`wifi_rssi_finder.fap` 35 892 Byte.
+Getesteter Build 0.2.0 (15.12.2026): SDK 1.5.1, `APPCHK` ohne Fehler, keine gesperrten Symbole,
+`wifi_rssi_finder.fap` 51 804 Byte, SHA-256 `a0b8baa6c984a0cb61d80e5f741231f66f394e29b54637850e004c02230678d7`
+(`dist/SHA256SUMS.txt`). Die FAP-Version steht in `src/fap/views.h` (`APP_VERSION`) und `application.fam`.
 
 Für Momentum / Official 1.4.3 (API 87.x) muss gegen das SDK dieser Firmware gebaut werden:
 `python -m ufbt update --url <SDK-zip-URL>` oder `--local <SDK.zip>` (SDK-Zip aus dem Release der
@@ -40,7 +41,9 @@ Die Original-App `5ghost_wifi_lab` bleibt daneben installiert; beide nicht gleic
 sh tools/run_tests.sh
 ```
 Mit anderem Compiler: `CC=gcc sh tools/run_tests.sh`.
-Erwartet: `158 passed, 0 failed` (FAP-Kern) und `304 passed, 0 failed` (Firmware + Integration).
+Erwartet (0.2.0): `274 passed, 0 failed` (FAP-Kern), `440 passed, 0 failed` (Firmware + Integration),
+`27 screens, 0 with layout errors` (UI, nur mit ufbt-SDK) und unter Windows `28 OK, 0 WARN, 0 FAIL`
+(Testwerkzeug gegen Simulator). Web-Flasher: `node tools/test_webflasher.mjs` → `32 passed, 0 failed`.
 
 Abgedeckt: MAC/IDENT/AP/AP2/RSSI-Parser inkl. versteckter SSID, `|` in SSID, Nicht-ASCII,
 zu lange Zeilen, ungültige Kanäle/MACs; AP-Tabelle (Mesh mit gleicher SSID, Ablauf, Kapazität);
@@ -49,7 +52,14 @@ Session-Zustandsmaschine (Probe, Scan, Tracking, Stop während Sweep, Timeouts, 
 Fallback bei `ERR:` auf `RSSI_START`); Firmware-Parser/Formatter und ein Ende-zu-Ende-Test
 FAP-Session ↔ Firmware über eine In-Memory-Verbindung.
 
-Nicht abgedeckt (nur auf Hardware prüfbar): `uart_client.c`, `storage.c`, GUI.
+Ab 0.2.0 zusätzlich: Station-Parser (`STA2:`/`STAS:`, Feldregeln), Stationstabelle der FAP (Reihenfolge,
+Ablauf, RSSI-Alter), Session im Stationsmodus (alte/fremde Firmware, Warten, keine Antwort, Ende, Ablehnung,
+Busy, Keepalive), Firmware-Zuordnung aller Frame-Arten, Tabelle voll/Verdrängung, Integration FAP ↔ Firmware
+mit Mock-Frames, Abziehen und Wiederkehr. UI-Layout: alle Ansichten mit Mock-Daten im Host-Renderer
+(`docs/UI.md`).
+
+Nicht abgedeckt (nur auf Hardware prüfbar): `uart_client.c`, `storage.c`, Eingabe-Handling in
+`wifi_rssi_finder.c`, echtes Display.
 
 ## Firmware (BW16) – nur bauen
 
