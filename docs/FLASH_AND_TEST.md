@@ -1,7 +1,7 @@
 # Flashing and testing – step by step
 
 > **Update to app 0.3.0 (beep, station search, English):** only the Flipper app changes. Download
-> `wifi_rssi_finder-0.3.0-api88.2.fap` from the web flasher page and replace the old file on the Flipper
+> `wifi_rssi_finder-0.3.1-api88.2.fap` from the web flasher page and replace the old file on the Flipper
 > (`SD/apps/GPIO/wifi_rssi_finder.fap`). **The board keeps firmware 0.2.0, no reflash.**
 >
 > **Update from firmware 0.1.0 to 0.2.0** (needed for the station list): unplug the board from the Flipper,
@@ -124,7 +124,7 @@ Every run writes a log to `logs\serial_test_*.log` – send this log along with 
 
 ## 4. Testing with the Flipper
 
-1. Save `dist\wifi_rssi_finder-0.3.0-api88.2.fap` (or the download on the web flasher page) with qFlipper as
+1. Save `dist\wifi_rssi_finder-0.3.1-api88.2.fap` (or the download on the web flasher page) with qFlipper as
    `SD/apps/GPIO/wifi_rssi_finder.fap`
    (Flipper firmware Official 1.5.x / API 88.x; for other firmwares see `docs/BUILD.md`).
 2. Unplug USB-C from the board, put the board on the Flipper.

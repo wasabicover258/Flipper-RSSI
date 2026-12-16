@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 – 2026-12-16 (Flipper app only; firmware stays 0.2.0)
+
+- The display stays lit the whole time the app is open (`sequence_display_backlight_enforce_on` at
+  start, `…_enforce_auto` on exit) – useful while you walk around searching by ear. No effect on the
+  original app or other apps once this one closes.
+- Channel map: the quietest channel is marked (underlined and shown in the status bar as “quiet N”).
+  2.4 GHz uses the least congested of 1/6/11 counting overlapping neighbours; 5 GHz uses the seen
+  channel with the fewest APs.
+- FAP 0.3.1: SHA-256 `847fd72e5877488b…`, built with SDK 1.5.1 / API 88.2, no warnings. Tests unchanged
+  (372 / 450 / 31 screens / 32 OK / 37).
+
+Note: a Flipper message like “App can't be opened / API mismatch” at launch comes from the Flipper's own
+firmware, not from this app. It means the installed Flipper firmware is older than the one the FAP was
+built for (API 88.2, Official 1.5.x). Fix: update the Flipper firmware to Official 1.5.x, or rebuild the
+FAP against the SDK of your firmware (`docs/BUILD.md`). It is not related to our BW16 board firmware.
+
 ## 0.3.0 – 2026-12-15 (Flipper app only; firmware stays 0.2.0)
 
 ### RSSI search for stations

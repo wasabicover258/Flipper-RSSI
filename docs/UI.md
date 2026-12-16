@@ -50,6 +50,10 @@
 5. **Old values:** RSSI older than 3 s (AP search), 8 s (station search) or 10 s (station list) → “OLD”, `--`
    or dotted bars. The beep pauses at the same limits. Missing values are never shown as 0 dBm.
 6. **Mock data** exists only in the host renderer; the app itself never shows invented values.
+7. **Backlight:** while the app is open the display is kept lit (`sequence_display_backlight_enforce_on`);
+   on exit it is handed back to the system setting. So searching by ear does not time out the screen.
+8. **Channel map:** the quietest channel is underlined and named in the status bar (“quiet N”). 2.4 GHz
+   weighs overlapping neighbours of 1/6/11; 5 GHz takes the seen channel with the fewest APs.
 
 ## Keys per view
 

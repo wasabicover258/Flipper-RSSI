@@ -530,11 +530,51 @@ void view_sta_detail(Canvas* c, const UiCtx* x) {
 
 /* ---------------- channel map ---------------- */
 
+/* 2.4 GHz: least congested of 1/6/11, counting overlapping neighbours (within 2 channels).
+ * Ties keep the lower channel. This is the channel to put your own AP on. */
+static int quiet_channel_24(const ChannelCount* cc, uint16_t n) {
+    static const int cand[3] = {1, 6, 11};
+    int best = cand[0], best_w = -1;
+    for(int k = 0; k < 3; k++) {
+        int w = 0;
+        for(uint16_t i = 0; i < n; i++) {
+            int d = (int)cc[i].channel - cand[k];
+            if(d < 0) d = -d;
+            if(d <= 2) w += cc[i].count;
+        }
+        if(best_w < 0 || w < best_w) {
+            best_w = w;
+            best = cand[k];
+        }
+    }
+    return best;
+}
+
+/* 5 GHz channels do not overlap: the quietest SEEN channel is the one with the fewest APs.
+ * Truly empty channels are quieter still but are not in the scan, so this is "of those in use". */
+static int quiet_channel_5(const ChannelCount* cc, uint16_t n) {
+    if(n == 0) return 0;
+    int best = cc[0].channel;
+    uint8_t best_c = cc[0].count;
+    for(uint16_t i = 1; i < n; i++)
+        if(cc[i].count < best_c) {
+            best_c = cc[i].count;
+            best = cc[i].channel;
+        }
+    return best;
+}
+
 void view_channels(Canvas* c, const UiCtx* x) {
     bool b5 = x->ui->chan_5g;
     ChannelCount cc[32];
     uint16_t n = ap_table_channel_map(&x->s->table, b5, cc, 32);
-    ui_status_bar(c, b5 ? "Channels 5 GHz" : "Channels 2.4 GHz", "APs/ch");
+    int quiet = b5 ? quiet_channel_5(cc, n) : quiet_channel_24(cc, n);
+    char right[20];
+    if(quiet > 0)
+        snprintf(right, sizeof(right), "quiet %d", quiet);
+    else
+        snprintf(right, sizeof(right), "APs/ch");
+    ui_status_bar(c, b5 ? "Channels 5 GHz" : "Channels 2.4 GHz", right);
     canvas_set_font(c, FontSecondary);
     const int base = 52, hmax = 30;
     uint8_t maxc = 1;
@@ -557,6 +597,7 @@ void view_channels(Canvas* c, const UiCtx* x) {
             }
             snprintf(lbl, sizeof(lbl), "%d", ch);
             canvas_draw_str_aligned(c, bx + 4, UI_HINT_BL, AlignCenter, AlignBottom, lbl);
+            if(ch == quiet) canvas_draw_line(c, bx, UI_HINT_BL + 1, bx + 6, UI_HINT_BL + 1);
         }
     } else if(n == 0) {
         ui_message(c, "No 5 GHz networks", "in the last scan.", NULL);
@@ -571,6 +612,8 @@ void view_channels(Canvas* c, const UiCtx* x) {
             canvas_draw_str_aligned(c, bx + (w - 2) / 2, base - h - 1, AlignCenter, AlignBottom, lbl);
             snprintf(lbl, sizeof(lbl), "%u", cc[i].channel);
             canvas_draw_str_aligned(c, bx + (w - 2) / 2, UI_HINT_BL, AlignCenter, AlignBottom, lbl);
+            if(cc[i].channel == quiet)
+                canvas_draw_line(c, bx, UI_HINT_BL + 1, bx + w - 3, UI_HINT_BL + 1);
         }
         if(n > shown) canvas_draw_str_aligned(c, UI_W - 2, 19, AlignRight, AlignBottom, "+more");
     }

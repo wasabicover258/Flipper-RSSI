@@ -21,6 +21,7 @@
 #include <gui/modules/text_box.h>
 #include <gui/modules/variable_item_list.h>
 #include <notification/notification.h>
+#include <notification/notification_messages.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -866,6 +867,8 @@ static App* app_alloc(void) {
     view_dispatcher_attach_to_gui(app->vd, app->gui, ViewDispatcherTypeFullscreen);
 
     app->notif = furi_record_open(RECORD_NOTIFICATION);
+    /* keep the display lit while the app is open (finding an AP by ear/eye takes a while) */
+    notification_message(app->notif, &sequence_display_backlight_enforce_on);
     app->beeper = furi_thread_alloc_ex("WrfBeep", 1024, beeper_thread, app);
     furi_thread_start(app->beeper);
 
@@ -884,6 +887,7 @@ static void app_free(App* app) {
     app->beeper_stop = true;
     furi_thread_join(app->beeper); /* finishes the current beep, at most ~60 ms */
     furi_thread_free(app->beeper);
+    notification_message(app->notif, &sequence_display_backlight_enforce_auto); /* hand the backlight back */
     furi_record_close(RECORD_NOTIFICATION);
 
     /* stop the board first (STOP / RSSI_STOP / STA_STOP), then release the USART */
