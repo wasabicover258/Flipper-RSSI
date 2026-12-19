@@ -1,1 +1,1 @@
-847fd72e5877488bdb093525d734e58ad54e2c0b0edc11e4a7e2c870033550b3 *wifi_rssi_finder-0.3.1-api88.2.fap
+b334894a2d53272ebe7fbe39c919496aab0fb8307e853dd791d3e0e002ba241b *wifi_rssi_finder-0.4.0-api88.2.fap

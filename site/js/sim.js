@@ -12,6 +12,10 @@ const FLASH_SIZE = 4 * 1024 * 1024;
 const NAK_ERR = 0xee; // error byte the simulator sends for anything unexpected
 export const SIM_FW = "0.2.0";
 const SIM_FEAT = "listap,rssi_track,sta_scan";
+// Stock PINGEQUA 5Ghost firmware (closed source) as seen on the UART: proto=1, single-letter
+// caps, AP: lines, per-target RADAR stream and the one-shot STASCAN client list. 'R' = Signal Radar.
+export const SIM_STOCK_FW = "3.0.0";
+const SIM_STOCK_CAPS = "DSEBHLICKR";
 
 // Synthetic stations for STA_START: [mac suffix, appears after s, flags, last event, rssi or null, frames/s]
 const SIM_STATIONS = [
@@ -39,8 +43,9 @@ export function simStationLine(s, ms) {
 }
 
 export class SimDevice {
-  constructor({ idleSyncMs = 150, faults = {} } = {}) {
+  constructor({ idleSyncMs = 150, faults = {}, fw = "wrf" } = {}) {
     this.idleSyncMs = idleSyncMs;
+    this.fw = fw === "stock" ? "stock" : "wrf"; // which firmware the app mode emulates
     this.faults = faults; // {refuseTailQuery, corruptWriteAt, nakPacket}
     this.flash = new Uint8Array(FLASH_SIZE);
     for (let i = 0; i < FLASH_SIZE; i++) this.flash[i] = (i * 7 + (i >> 11)) & 0xff;
@@ -101,7 +106,10 @@ export class SimDevice {
       this.lastActivity = Date.now();
     } else {
       this.mode = "app";
-      this._sendText("\n# WRF firmware " + SIM_FW + " ready, radio=ok (SIMULATOR)\n");
+      if (this.fw === "stock")
+        this._sendText("\n# 5Ghost firmware " + SIM_STOCK_FW + " ready (SIMULATOR)\n");
+      else
+        this._sendText("\n# WRF firmware " + SIM_FW + " ready, radio=ok (SIMULATOR)\n");
     }
   }
 
@@ -217,6 +225,7 @@ export class SimDevice {
   }
 
   _appLine(cmd) {
+    if (this.fw === "stock") return this._appLineStock(cmd);
     const parts = cmd.split(/\s+/);
     const aps = [
       ["HomeNet", "02:11:22:33:44:01", 6, 4194308, -48, 1],
@@ -288,6 +297,77 @@ export class SimDevice {
           this._sendText("RSSI:END\n");
         }
         return;
+      case "":
+        return;
+      default:
+        return this._sendText("ERR:UNKNOWN\n");
+    }
+  }
+
+  // ---- minimal STOCK 5Ghost firmware behaviour (proto=1, AP:, RADAR, STASCAN)
+  _appLineStock(cmd) {
+    const parts = cmd.split(/\s+/);
+    // AP: lines are not percent-encoded; keep SSIDs free of '|'.
+    const aps = [
+      ["HomeNet", "02:11:22:33:44:01", 6, 4194308, -48, 1],
+      ["HomeNet-5G", "02:11:22:33:44:02", 44, 12582916, -61, 2],
+      ["Guest", "02:11:22:33:44:03", 11, 4194308, -77, 0],
+      ["Lab-5G", "02:11:22:33:44:04", 149, 8388612, -83, 2],
+      ["", "02:11:22:33:44:05", 1, 0, -90, 0],
+    ];
+    // Synthetic STASCAN clients: [mac12, rssi or null, frames]
+    const clients = [
+      ["0253494D0001", -55, 42],
+      ["0253494D0002", null, 7],
+      ["0253494D0003", -78, 3],
+    ];
+    switch (parts[0]) {
+      case "HELLO":
+        return this._sendText("IDENT:brand=5GHOST;fw=" + SIM_STOCK_FW + ";proto=1;caps=" + SIM_STOCK_CAPS +
+          ";board=A1;auth=U\n");
+      case "STOP":
+        this.app.tracking = null;
+        this.app.stations = null;
+        return;
+      case "PING":
+        return; // the stock firmware does not implement PING
+      case "LISTAP":
+        this.app.timers.push(setTimeout(() => {
+          let s = "";
+          aps.forEach((a, i) => (s += "AP:" + i + "|" + a.join("|") + "\n"));
+          this._sendText(s + "SCAN:OK\n");
+        }, 1500));
+        return;
+      case "RADAR": {
+        // RADAR <W|S|B> <mac12> <ch>
+        if (parts.length !== 4 || !/^[0-9A-Fa-f]{12}$/.test(parts[2])) return this._sendText("ERR:CMD:args\n");
+        const t0 = Date.now();
+        const tr = { mac: parts[2].toUpperCase(), kind: parts[1] };
+        this.app.stations = null;
+        this.app.tracking = tr;
+        const tick = () => {
+          if (this.app.tracking !== tr) return;
+          const ms = Date.now() - t0;
+          const silent = (ms / 500) % 9 < 1; // occasional quiet period
+          const rssi = silent ? 0 : Math.round(-58 + 12 * Math.sin(ms / 4000));
+          const pkts = silent ? 0 : 1 + (Math.floor(ms / 100) % 4);
+          this._sendText("RADAR:" + rssi + "|" + pkts + "|" + (silent ? 300 : 80) + "\n");
+          this.app.timers.push(setTimeout(tick, 100)); // ~10 Hz
+        };
+        this.app.timers.push(setTimeout(tick, 100));
+        return;
+      }
+      case "STASCAN": {
+        // STASCAN <bssid12> <ch> [max]
+        if (parts.length < 3 || !/^[0-9A-Fa-f]{12}$/.test(parts[1])) return this._sendText("ERR:CMD:args\n");
+        this.app.tracking = null;
+        this.app.timers.push(setTimeout(() => {
+          let s = "";
+          clients.forEach((c, i) => (s += "STA:" + i + "|" + c[0] + "|" + (c[1] === null ? "-" : c[1]) + "|" + c[2] + "\n"));
+          this._sendText(s + "STAT:scanned 3 clients\nSTA:OK\n");
+        }, 1200));
+        return;
+      }
       case "":
         return;
       default:

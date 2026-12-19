@@ -60,25 +60,58 @@ static void record(Session* s, int16_t raw, uint32_t now) {
     if(s->on_sample) s->on_sample(s->target, s->target_channel, raw, now, s->ctx);
 }
 
-bool session_fast_mode_available(const Session* s) {
+/* Our own wrf/2 firmware: proto>=2 and comma-separated feature words. */
+static bool fw_wrf_rssi(const Session* s) {
     return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "rssi_track");
+}
+static bool fw_wrf_sta(const Session* s) {
+    return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "sta_scan");
+}
+/* Official 5Ghost firmware: single-letter caps, no wrf/2 feat words (proto 1 or absent). */
+static bool fw_official(const Session* s) {
+    return s->have_ident && s->ident.caps[0] != '\0' && s->ident.feat[0] == '\0';
+}
+/* Official firmware with the Signal Radar capability ('R'): per-target RSSI via RADAR. */
+static bool fw_radar(const Session* s) {
+    return fw_official(s) && wrf_ident_has_cap(&s->ident, 'R');
+}
+
+bool session_fast_mode_available(const Session* s) {
+    return fw_wrf_rssi(s) || fw_radar(s);
+}
+
+const char* session_rssi_backend_name(const Session* s) {
+    if(fw_wrf_rssi(s)) return "fast (RSSI_START)";
+    if(fw_radar(s)) return "radar (RADAR)";
+    return "compat (LISTAP)";
 }
 
 bool session_sta_available(const Session* s) {
-    return s->have_ident && s->ident.proto >= 2 && wrf_ident_has_feat(&s->ident, "sta_scan");
+    /* Official firmware: the one-shot STASCAN client list ships with the Signal Radar
+     * generation (cap 'R', firmware >= 3.0.0). Older official firmware (e.g. 2.9.0) is
+     * left without the station overview, as before. */
+    return fw_wrf_sta(s) || fw_radar(s);
 }
 
 static StaStartResult sta_begin(Session* s, const uint8_t bssid[6], uint16_t channel, bool clear, uint32_t now) {
     if(!session_sta_available(s)) return StaStartUnsupported;
     if(s->state != SessionApList && s->state != SessionIdle) return StaStartInvalid;
     if(s->sweep_in_flight) return StaStartBusy;
+    bool stock = !fw_wrf_sta(s); /* official firmware: one-shot STASCAN instead of STA_START */
     char cmd[48];
-    if(!wrf_cmd_sta_start(cmd, sizeof(cmd), bssid, channel)) return StaStartInvalid;
+    if(stock) {
+        if(!wrf_cmd_stascan(cmd, sizeof(cmd), bssid, channel)) return StaStartInvalid;
+    } else if(!wrf_cmd_sta_start(cmd, sizeof(cmd), bssid, channel)) {
+        return StaStartInvalid;
+    }
+    s->sta_stock = stock;
     memmove(s->sta_bssid, bssid, 6);
     s->sta_channel = channel;
     s->sta_valid = true;
     if(clear) sta_table_clear(&s->sta);
     memset(&s->sta_status, 0, sizeof(s->sta_status));
+    memmove(s->sta_status.bssid, bssid, 6);
+    s->sta_status.channel = channel;
     s->sta_have_status = false;
     s->sta_run = StaRunWaiting;
     s->sta_started_ms = now;
@@ -106,8 +139,13 @@ StaStartResult session_sta_resume(Session* s, uint32_t now) {
 bool session_track_station(Session* s, const uint8_t mac[6], uint32_t now) {
     if(!s->sta_valid || !session_fast_mode_available(s) || s->sweep_in_flight) return false;
     if(s->state != SessionStations && s->state != SessionApList) return false;
+    bool radar = !fw_wrf_rssi(s); /* official firmware: RADAR S, else our RSSI_START */
     char cmd[48];
-    if(!wrf_cmd_rssi_start(cmd, sizeof(cmd), mac, s->sta_channel)) return false;
+    if(radar) {
+        if(!wrf_cmd_radar(cmd, sizeof(cmd), 'S', mac, s->sta_channel)) return false;
+    } else if(!wrf_cmd_rssi_start(cmd, sizeof(cmd), mac, s->sta_channel)) {
+        return false;
+    }
     memcpy(s->target, mac, 6);
     s->target_channel = s->sta_channel;
     s->target_set = true;
@@ -119,7 +157,7 @@ bool session_track_station(Session* s, const uint8_t mac[6], uint32_t now) {
     s->consecutive_timeouts = 0;
     s->error[0] = '\0';
     s->state = SessionTracking; /* the firmware leaves the station mode itself (STAS:END is ignored) */
-    s->mode = TrackModeFast;
+    s->mode = radar ? TrackModeRadar : TrackModeFast;
     s->fast_last_ms = now;
     s->fast_ping_ms = now;
     tx(s, cmd);
@@ -129,7 +167,8 @@ bool session_track_station(Session* s, const uint8_t mac[6], uint32_t now) {
 void session_sta_stop(Session* s, uint32_t now) {
     (void)now;
     if(s->state != SessionStations) return;
-    tx(s, "STA_STOP\n");
+    /* STASCAN is one-shot; STOP ends any lingering scan on the official firmware. */
+    tx(s, s->sta_stock ? "STOP\n" : "STA_STOP\n");
     s->state = SessionApList;
 }
 
@@ -169,8 +208,11 @@ bool session_track(Session* s, uint16_t idx, uint32_t now) {
 
     if(s->cfg.allow_fast_mode && session_fast_mode_available(s) && !s->sweep_in_flight) {
         char cmd[48];
-        if(wrf_cmd_rssi_start(cmd, sizeof(cmd), s->target, s->target_channel)) {
-            s->mode = TrackModeFast;
+        bool radar = !fw_wrf_rssi(s); /* official firmware: RADAR W, else our RSSI_START */
+        bool built = radar ? (wrf_cmd_radar(cmd, sizeof(cmd), 'W', s->target, s->target_channel) != 0) :
+                             (wrf_cmd_rssi_start(cmd, sizeof(cmd), s->target, s->target_channel) != 0);
+        if(built) {
+            s->mode = radar ? TrackModeRadar : TrackModeFast;
             s->fast_last_ms = now;
             s->fast_ping_ms = now;
             tx(s, cmd);
@@ -191,6 +233,9 @@ void session_stop(Session* s, uint32_t now) {
     if(s->state == SessionTracking && s->mode == TrackModeFast) {
         s->mode = TrackModeCompat; /* first: the RSSI:END reply must not restart a station stream */
         tx(s, "RSSI_STOP\n");
+    } else if(s->state == SessionTracking && s->mode == TrackModeRadar) {
+        s->mode = TrackModeCompat;
+        tx(s, "STOP\n"); /* official firmware ends the RADAR stream on STOP */
     }
     if(s->state == SessionTracking || s->state == SessionScanning) {
         s->state = s->sweep_in_flight ? SessionStopping : SessionApList;
@@ -201,7 +246,7 @@ void session_stop(Session* s, uint32_t now) {
 
 void session_shutdown(Session* s) {
     if(s->state == SessionTracking && s->mode == TrackModeFast) tx(s, "RSSI_STOP\n");
-    if(s->state == SessionStations) tx(s, "STA_STOP\n");
+    if(s->state == SessionStations && !s->sta_stock) tx(s, "STA_STOP\n");
     /* STOP is the documented "end current operation" command of the original firmware. */
     tx(s, "STOP\n");
     s->sweep_in_flight = false;
@@ -305,21 +350,58 @@ void session_on_line(Session* s, const char* line, uint32_t now) {
     case WrfLineStaEnd:
         if(s->state == SessionStations) s->sta_run = StaRunEnded;
         break;
+    case WrfLineRadar:
+        /* official firmware RADAR stream: the line carries no MAC, it belongs to the
+         * current target. rssi is WRF_RSSI_INVALID (== RSSI_NONE) on a silent period. */
+        if(s->state == SessionTracking && s->mode == TrackModeRadar) {
+            s->fast_last_ms = now;
+            record(s, l.u.radar.rssi, now);
+        }
+        break;
+    case WrfLineStaScan:
+        /* official firmware STASCAN row: one client of the selected AP. */
+        if(s->state == SessionStations && s->sta_stock) {
+            WrfSta ws;
+            memset(&ws, 0, sizeof(ws));
+            memcpy(ws.mac, l.u.sta_scan.mac, 6);
+            ws.flags = WRF_STA_DATA_TX; /* STASCAN lists stations attributed to this BSSID */
+            ws.last = WRF_STA_DATA_TX;
+            ws.rssi = l.u.sta_scan.rssi;
+            ws.frames = l.u.sta_scan.frames;
+            sta_table_upsert(&s->sta, &ws, now);
+            s->sta_run = StaRunActive;
+            s->sta_have_status = true;
+            s->sta_status_ms = now;
+            s->sta_status.stations = s->sta.count;
+            s->sta_status.elapsed_ms = now - s->sta_started_ms;
+        }
+        break;
+    case WrfLineStaScanOk:
+        /* STASCAN finished: the one-shot client list is complete. */
+        if(s->state == SessionStations && s->sta_stock) {
+            s->sta_run = StaRunEnded;
+            s->sta_status.elapsed_ms = now - s->sta_started_ms;
+        }
+        break;
     case WrfLineError:
         snprintf(s->last_fw_error, sizeof(s->last_fw_error), "%s", l.u.error);
         if(s->state == SessionStations && strncmp(l.u.error, "STA_START:", 10) == 0) s->sta_run = StaRunRejected;
-        if(s->state == SessionTracking && s->mode == TrackModeFast) {
+        if(s->state == SessionStations && s->sta_stock &&
+           (strncmp(l.u.error, "STASCAN:", 8) == 0 || strncmp(l.u.error, "UNKNOWN", 7) == 0))
+            s->sta_run = StaRunRejected;
+        if(s->state == SessionTracking && (s->mode == TrackModeFast || s->mode == TrackModeRadar)) {
             if(s->target_is_station) {
                 set_error(s, "Board rejected the search");
             } else {
-                s->mode = TrackModeCompat; /* RSSI_START rejected: fall back */
+                s->mode = TrackModeCompat; /* RSSI_START / RADAR rejected: fall back to sweeps */
                 s->next_sweep_ms = now;
             }
         }
         break;
     case WrfLineMalformed:
         s->malformed_lines++;
-        if(s->state == SessionStations && (strncmp(line, "STA2:", 5) == 0 || strncmp(line, "STAS:", 5) == 0))
+        if(s->state == SessionStations && (strncmp(line, "STA2:", 5) == 0 || strncmp(line, "STAS:", 5) == 0 ||
+                                           (s->sta_stock && strncmp(line, "STA:", 4) == 0)))
             s->sta_bad_lines++;
         break;
     case WrfLineApExt:
@@ -357,6 +439,15 @@ void session_tick(Session* s, uint32_t now) {
 
     if(s->state == SessionStations) {
         sta_table_expire(&s->sta, now);
+        if(s->sta_stock) {
+            /* STASCAN is one-shot: only wait for the first row, then the list is final.
+             * No STAS: keep-alive, no per-second status, so skip the "no response" timeout
+             * once rows have arrived. */
+            if(s->sta_run == StaRunWaiting && now - s->sta_status_ms >= s->cfg.sweep_timeout_ms) {
+                s->sta_run = StaRunNoResponse;
+            }
+            return;
+        }
         if((s->sta_run == StaRunActive || s->sta_run == StaRunWaiting || s->sta_run == StaRunNoResponse) &&
            now - s->sta_status_ms >= s->cfg.sta_timeout_ms) {
             s->sta_run = StaRunNoResponse;
@@ -376,7 +467,9 @@ void session_tick(Session* s, uint32_t now) {
                 s->fast_last_ms = now;
                 record(s, RSSI_NONE, now);
             }
-            if(now - s->fast_ping_ms >= s->cfg.fast_keepalive_ms) {
+            /* Only our own firmware needs a PING keep-alive. The official firmware streams
+             * RADAR continuously until STOP and may not implement PING. */
+            if(s->mode == TrackModeFast && now - s->fast_ping_ms >= s->cfg.fast_keepalive_ms) {
                 s->fast_ping_ms = now;
                 tx(s, "PING\n");
             }

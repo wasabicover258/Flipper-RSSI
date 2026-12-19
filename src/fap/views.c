@@ -306,7 +306,8 @@ void view_track(Canvas* c, const UiCtx* x) {
     const RssiFilter* f = &s->filter;
     char title[WRF_SSID_BUF + 8], mode[24];
     track_title(x, title, sizeof(title));
-    snprintf(mode, sizeof(mode), "ch%u %s", s->target_channel, s->mode == TrackModeFast ? "2/s" : "1/11s");
+    const char* rate = s->mode == TrackModeFast ? "2/s" : (s->mode == TrackModeRadar ? "10/s" : "1/11s");
+    snprintf(mode, sizeof(mode), "ch%u %s", s->target_channel, rate);
     ui_status_bar(c, title, mode);
     if(s->state == SessionError) {
         ui_message(c, "No measurement", s->error, NULL);
@@ -365,7 +366,10 @@ static void sta_subheader(Canvas* c, const UiCtx* x) {
         canvas_draw_str_aligned(c, UI_W - UI_MARGIN, STA_SUB_BL, AlignRight, AlignBottom, "Board?");
         return;
     case StaRunEnded:
-        snprintf(b, sizeof(b), "ended by the board");
+        if(s->sta_stock)
+            snprintf(b, sizeof(b), "scan complete (%u)", s->sta.count);
+        else
+            snprintf(b, sizeof(b), "ended by the board");
         break;
     case StaRunRejected:
         snprintf(b, sizeof(b), "rejected: %.20s", s->last_fw_error);

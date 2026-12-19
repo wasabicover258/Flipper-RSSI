@@ -308,7 +308,7 @@ static void build_info(App* app) {
         s,
         "Mode: %s\nState: %s\nSweeps: %lu\nAPs: %u (dropped %u)\nMalformed lines: %u\n"
         "Unknown lines: %u\nToo long lines: %lu\nRX overflow: %lu\nLast FW error: %s\n",
-        session_fast_mode_available(ss) ? "fast (RSSI_START)" : "compat (LISTAP)",
+        session_rssi_backend_name(ss),
         session_state_name(ss->state),
         (unsigned long)ss->sweeps_done,
         ss->table.count,

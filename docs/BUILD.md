@@ -15,9 +15,10 @@ python -m ufbt update          # once: SDK of the release channel (tested: 1.5.1
 python -m ufbt                 # result: src\fap\dist\wifi_rssi_finder.fap
 ```
 
-Tested build 0.3.0 (2026-12-15): SDK 1.5.1, `APPCHK` without errors, no blocked symbols, no compiler warnings,
-`wifi_rssi_finder.fap` 55 264 bytes, SHA-256 `649e87c087b5115b9073f8374c6323105b2cb06eeee043c2dca60a9f8dd89317`
-(`dist/SHA256SUMS.txt`). The FAP version is in `src/fap/views.h` (`APP_VERSION`) and `application.fam`.
+Tested build 0.4.0 (2026-12-19): SDK 1.5.1, `APPCHK` Target 7 / API 88.2, no blocked symbols, no compiler warnings,
+`wifi_rssi_finder-0.4.0-api88.2.fap` 58 476 bytes, SHA-256
+`b334894a2d53272ebe7fbe39c919496aab0fb8307e853dd791d3e0e002ba241b` (`dist/SHA256SUMS.txt`).
+The FAP version is in `src/fap/views.h` (`APP_VERSION`) and `application.fam`.
 The ufbt build is **not bit-reproducible**: two builds of the same sources have the same size but differ in
 content (checked 2026-12-15), so a rebuild will not match this hash. The hash identifies the published file.
 

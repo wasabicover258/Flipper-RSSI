@@ -3,78 +3,69 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flipper RSSI – web flasher for BW16 / 5Ghost</title>
+  <title>Flipper RSSI – WiFi RSSI Finder app for the 5Ghost / BW16</title>
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
 <header>
   <div class="wrap">
     <h1>Flipper RSSI</h1>
-    <p class="sub">Web flasher and test page for the WRF firmware (BW16 / RTL8720DN) and the Flipper app <b>WiFi RSSI Finder</b>.</p>
+    <p class="sub">One board, two apps. Flash the <b>official PINGEQUA 5Ghost firmware</b> and run both the
+      original <b>5Ghost WiFi Lab</b> app and our <b>WiFi RSSI Finder</b> app on it — no custom firmware needed.</p>
     <p class="note">Unofficial community project. Not affiliated with PINGEQUA or Flipper Devices.
-      Passive reception only: no deauth, no evil twin, no handshake capture.</p>
+      Our app is passive reception only: no deauth, no evil twin, no handshake capture.
+      The PINGEQUA firmware is left completely unchanged.</p>
   </div>
 </header>
 
 <main class="wrap">
   <div id="unsupported" class="banner warn" hidden>
-    This browser cannot talk to serial devices. Please use <b>Chrome</b> or <b>Edge</b> on a desktop computer.
-    The downloads below still work.
+    This browser cannot talk to serial devices. Please use <b>Chrome</b> or <b>Edge</b> on a desktop computer
+    for the optional USB test below. The firmware link and the app download work in every browser.
   </div>
   <div id="simbanner" class="banner info" hidden>
     <b>Simulator mode</b> (<code>?sim=1</code>): no real device is used. All values and stations are invented.
   </div>
 
+  <section class="card" id="sec-firmware">
+    <h2><span class="num">1</span> Flash the latest 5Ghost firmware</h2>
+    <p>Our <b>WiFi RSSI Finder</b> app talks to the board over the same UART protocol as the official app
+      (passive scan, the <code>RADAR</code> per-target RSSI stream and the <code>STASCAN</code> client list).
+      So the firmware you want is simply the <b>latest official PINGEQUA firmware</b> — the one both apps are built for.</p>
+    <p><b>Flash it with PINGEQUA's own browser flasher</b> (it writes PINGEQUA's firmware; we do not re-host it):</p>
+    <p class="row">
+      <a class="btn primary" href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">
+        Open the official 5Ghost flasher →</a>
+    </p>
+    <p class="small">Unplug the board from the Flipper, connect it via USB-C, pick the newest firmware version in the
+      flasher and follow its steps. A freshly bought 5Ghost board usually already ships with recent firmware —
+      the <b>Signal Radar</b> feature (needed for our RSSI search) needs board firmware <b>3.0.0 or newer</b>.</p>
+  </section>
+
+  <section class="card" id="sec-app">
+    <h2><span class="num">2</span> Install the WiFi RSSI Finder app</h2>
+    <p>Copy the <code>.fap</code> to <code>SD/apps/GPIO/</code> on the Flipper (for example with qFlipper), next to the
+      original 5Ghost app. Built for the official Flipper firmware 1.5.x (API 88.x); other firmwares need their own build.</p>
+    <ul id="fap-list" class="files"></ul>
+    <p class="small">The original <b>5Ghost WiFi Lab</b> app stays installed and works as before — both apps share the one
+      firmware on the board. Official app and firmware:
+      <a href="https://github.com/pingequalab/5ghost-wifi-lab/releases" target="_blank" rel="noopener">pingequalab/5ghost-wifi-lab</a>.</p>
+    <p class="note">In the app: <b>Networks</b> scans passively; pick an AP → <b>Search</b> for an RSSI trend with a beep
+      that rises as you get closer; <b>Right</b> on an AP opens its passive station overview, and a station can be searched too.
+      RSSI is a relative trend, not a distance. Use it only in your own environment or with explicit permission.</p>
+  </section>
+
   <section class="card" id="sec-connect">
-    <h2><span class="num">1</span> Connect the board</h2>
-    <p><b>Unplug the board from the Flipper</b> and connect it to the computer via USB-C. Then choose the COM port
+    <h2><span class="num">3</span> Test over USB <span class="small">(optional, no Flipper)</span></h2>
+    <p>Talks to the board over USB in the browser (Chrome or Edge). Works with the official 5Ghost firmware
+      (Identify, Scan, Track via <code>RADAR</code>, Stations via <code>STASCAN</code>) and with our own WRF firmware.</p>
+    <p><b>Unplug the board from the Flipper</b> and connect it via USB-C, then choose the COM port
       (usually “USB-SERIAL CH340 (COMx)”).</p>
     <div class="row">
       <button id="btn-connect" class="primary">Choose COM port and connect</button>
       <button id="btn-disconnect" hidden>Disconnect</button>
       <span id="conn-status" class="status">Not connected</span>
     </div>
-  </section>
-
-  <section class="card" id="sec-flash">
-    <h2><span class="num">2</span> Flash the firmware</h2>
-    <p>Firmware <b id="fw-version">–</b> for BW16 / RTL8720DN. Only the boot loaders and the app are written
-      (<code>0x08000000</code>–<code id="fw-end">…</code>). The last flash sector (UID of the 5Ghost board) is never
-      erased; its checksum is compared before and after.</p>
-
-    <fieldset>
-      <legend>Which board?</legend>
-      <label><input type="radio" name="target" value="5ghost" checked> PINGEQUA 5Ghost (BW16)</label>
-      <label><input type="radio" name="target" value="bw16"> other BW16 board (Ai-Thinker or similar)</label>
-    </fieldset>
-    <fieldset>
-      <legend>Download mode</legend>
-      <label><input type="radio" name="mode" value="auto" checked> automatic (DTR/RTS)</label>
-      <label><input type="radio" name="mode" value="manual"> by hand: hold <b>BURN</b>, press <b>RST</b> briefly, release <b>BURN</b> – then “Flash”</label>
-    </fieldset>
-    <fieldset>
-      <legend>Before you start</legend>
-      <label><input type="checkbox" id="chk-detached"> The board is unplugged from the Flipper and only connected via USB.</label>
-      <label id="lbl-recovery"><input type="checkbox" id="chk-recovery"> I have tried the
-        <a href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">official 5Ghost flasher</a>
-        once with the original firmware and know how to get back.</label>
-    </fieldset>
-
-    <div class="row">
-      <button id="btn-flash" class="primary" disabled>Flash firmware</button>
-      <span id="flash-status" class="status"></span>
-    </div>
-    <div class="progress" hidden id="progress"><div id="progress-bar"></div><span id="progress-label"></span></div>
-    <details id="flash-log-wrap">
-      <summary>Log</summary>
-      <pre id="flash-log" class="log"></pre>
-    </details>
-  </section>
-
-  <section class="card" id="sec-test">
-    <h2><span class="num">3</span> Test (without Flipper)</h2>
-    <p>Talks to the firmware over USB. With the original 5Ghost firmware only “Identify” and “Scan” work;
-      “Track” needs the WRF firmware, “Stations” WRF firmware 0.2.0 or later.</p>
     <div class="row">
       <button id="btn-hello" disabled>Identify board</button>
       <button id="btn-scan" disabled>Scan networks (~11 s)</button>
@@ -103,13 +94,13 @@
           <tbody></tbody>
         </table>
       </div>
-      <div class="track-meta">Passive, header metadata only, on the AP's channel. “likely associated” = data traffic with
-        this BSSID was seen; whether a device is connected right now cannot be told passively. Evidence: D data to AP,
-        R data from AP, A association, U authentication, P probe, L leave (deauth/disassoc). Needs WRF firmware 0.2.0 or later.
+      <div class="track-meta">Passive, on the AP's channel. With the official firmware the client list comes from one
+        <code>STASCAN</code> pass; with the WRF firmware it is a continuous passive overview. “likely associated” = traffic
+        attributed to this BSSID was seen; whether a device is connected right now cannot be told passively.
         “Track” searches one station by RSSI; a station only gives values while it transmits.</div>
     </div>
     <div class="row">
-      <input id="raw-cmd" type="text" placeholder="Command, e.g. PING" maxlength="90" disabled>
+      <input id="raw-cmd" type="text" placeholder="Command, e.g. HELLO" maxlength="90" disabled>
       <button id="btn-raw" disabled>Send</button>
     </div>
     <details>
@@ -118,30 +109,63 @@
     </details>
   </section>
 
-  <section class="card" id="sec-downloads">
-    <h2><span class="num">4</span> Downloads</h2>
-    <h3>Flipper app “WiFi RSSI Finder”</h3>
-    <p>Copy to <code>SD/apps/GPIO/</code> (for example with qFlipper). Built for the official Flipper firmware 1.5.x
-      (API 88.x); other firmwares need their own build.</p>
-    <ul id="fap-list" class="files"></ul>
-    <h3>Firmware files</h3>
-    <ul id="fw-list" class="files"></ul>
-    <p class="small"><a href="files/firmware-SHA256SUMS.txt">SHA256SUMS.txt</a> · source code and build guide in the
-      <a id="repo-link" href="https://github.com/wasabicover258/Flipper-RSSI">GitHub repository</a></p>
+  <section class="card" id="sec-flash">
+    <h2><span class="num">4</span> Advanced: our own open firmware <span class="small">(optional)</span></h2>
+    <details id="adv-flash">
+      <summary>Flash the open WRF firmware instead of the PINGEQUA firmware</summary>
+      <p class="note">This writes <b>our own</b> open-source firmware (<b id="fw-version">–</b>, BW16 / RTL8720DN). It runs the
+        WiFi RSSI Finder app, but <b>not</b> the official 5Ghost app. For “both apps on one board”, keep the PINGEQUA
+        firmware from step 1 instead. Only the boot loaders and the app are written
+        (<code>0x08000000</code>–<code id="fw-end">…</code>); the last flash sector (UID of the 5Ghost board) is never erased.</p>
+      <fieldset>
+        <legend>Which board?</legend>
+        <label><input type="radio" name="target" value="5ghost" checked> PINGEQUA 5Ghost (BW16)</label>
+        <label><input type="radio" name="target" value="bw16"> other BW16 board (Ai-Thinker or similar)</label>
+      </fieldset>
+      <fieldset>
+        <legend>Download mode</legend>
+        <label><input type="radio" name="mode" value="auto" checked> automatic (DTR/RTS)</label>
+        <label><input type="radio" name="mode" value="manual"> by hand: hold <b>BURN</b>, press <b>RST</b> briefly, release <b>BURN</b> – then “Flash”</label>
+      </fieldset>
+      <fieldset>
+        <legend>Before you start</legend>
+        <label><input type="checkbox" id="chk-detached"> The board is unplugged from the Flipper and only connected via USB.</label>
+        <label id="lbl-recovery"><input type="checkbox" id="chk-recovery"> I have tried the
+          <a href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">official 5Ghost flasher</a>
+          once and know how to get back to the PINGEQUA firmware.</label>
+      </fieldset>
+      <p class="small">Connect the board first in step 3, then flash here.</p>
+      <div class="row">
+        <button id="btn-flash" class="primary" disabled>Flash WRF firmware</button>
+        <span id="flash-status" class="status"></span>
+      </div>
+      <div class="progress" hidden id="progress"><div id="progress-bar"></div><span id="progress-label"></span></div>
+      <details id="flash-log-wrap">
+        <summary>Log</summary>
+        <pre id="flash-log" class="log"></pre>
+      </details>
+      <h3>WRF firmware files</h3>
+      <ul id="fw-list" class="files"></ul>
+      <p class="small"><a href="files/firmware-SHA256SUMS.txt">SHA256SUMS.txt</a></p>
+    </details>
   </section>
 
   <section class="card" id="sec-back">
-    <h2><span class="num">5</span> Back to the original firmware</h2>
-    <p>Unplug the board from the Flipper, connect it via USB and flash the original firmware with the
+    <h2><span class="num">5</span> Back to / staying on the PINGEQUA firmware</h2>
+    <p>If you flashed the WRF firmware and want the official 5Ghost app back, unplug the board from the Flipper, connect it
+      via USB and re-flash the original firmware with the
       <a href="https://flash.pingequa.com/devices/bw16-5ghost" target="_blank" rel="noopener">official 5Ghost flasher</a>.
-      The original app works as before afterwards.</p>
+      If you followed step 1 you are already on the PINGEQUA firmware and both apps work.</p>
+    <p class="small">Source code and build guide in the
+      <a id="repo-link" href="https://github.com/wasabicover258/Flipper-RSSI">GitHub repository</a>.</p>
   </section>
 </main>
 
 <footer class="wrap small">
-  MIT license. The firmware contains parts of the Realtek SDK (Apache-2.0 / MIT), FreeRTOS and lwIP;
-  boot loaders and flash loader come from the Realtek package <code>ameba-arduino-d</code> (MIT).
-  Details: <a href="https://github.com/wasabicover258/Flipper-RSSI/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
+  MIT license for our own code. The WRF firmware binaries contain parts of the Realtek SDK (Apache-2.0 / MIT),
+  FreeRTOS and lwIP; boot loaders and flash loader come from the Realtek package <code>ameba-arduino-d</code> (MIT).
+  The PINGEQUA 5Ghost firmware is PINGEQUA's own and is not distributed here. Details:
+  <a href="https://github.com/wasabicover258/Flipper-RSSI/blob/main/THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a>.
   Use at your own risk.
 </footer>
 

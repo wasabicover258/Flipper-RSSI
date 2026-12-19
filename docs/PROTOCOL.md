@@ -1,15 +1,22 @@
 # UART protocol reference
 
-Two dialects. The FAP detects automatically which one is present.
+Three dialects. The FAP detects automatically which one is present from the `IDENT:` answer.
 
-| | **compat** (original 5Ghost firmware) | **wrf/2** (own firmware, `src/firmware`) |
-|---|---|---|
-| Source | documented from the original FAP source code, see `PHASE0_AUDIT.md` §5 | defined in this document |
-| Detection | `IDENT:` with `proto=1` or no IDENT answer at all | `IDENT:` with `proto=2` and `feat=…rssi_track…` |
-| AP lines | `AP:` (SSID **without** escaping) | `AP2:` (SSID percent-encoded) |
-| RSSI search | repeated `LISTAP` sweeps (~1 value / 11 s) | streaming `RSSI_START` (2 values / s) |
-| Stations | **not used** (`STASCAN` of the original FW is never sent, `STA:` ignored) | `STA_START` (from FW 0.2.0, `feat=…sta_scan`) |
-| Station search | not available | `RSSI_START <station MAC> <AP channel>` (FAP 0.3.0, after a station list) |
+| | **compat** (old 5Ghost firmware) | **official/radar** (5Ghost firmware ≥ 3.0.0) | **wrf/2** (own firmware, `src/firmware`) |
+|---|---|---|---|
+| Source | documented from the original FAP source, `PHASE0_AUDIT.md` §5 | read from the official FAP source (MIT), see below | defined in this document |
+| Detection | `IDENT:` `proto=1`, single-letter `caps`, no `feat` | as compat **and** `caps` contains `R` (Signal Radar) | `IDENT:` `proto=2` and `feat=…rssi_track…` |
+| AP lines | `AP:` (SSID **without** escaping) | `AP:` (same) | `AP2:` (SSID percent-encoded) |
+| RSSI search | repeated `LISTAP` sweeps (~1 value / 11 s) | streaming `RADAR W <mac> <ch>` (~10 / s) | streaming `RSSI_START` (2 / s) |
+| Stations | not used on old firmware | one-shot `STASCAN <bssid> <ch> 8` → `STA:` list | `STA_START` (from FW 0.2.0, `feat=…sta_scan`) |
+| Station search | not available | `RADAR S <station MAC> <AP channel>` | `RSSI_START <station MAC> <AP channel>` |
+
+> **official/radar** lets the **unmodified** PINGEQUA firmware serve both the original 5Ghost app and this one.
+> The command/answer formats below are read from the official FAP's public source (`fap/signal_radar.c`,
+> `fap/ghost5.c`, `fap/plugins/wifi/wifi_plugin.c` in `pingequalab/5ghost-wifi-lab`); the board firmware itself is
+> closed/GPLv3-upstream and is not rebuilt or redistributed. The FAP only ever *reads* (`HELLO`, `LISTAP`, `RADAR`,
+> `STASCAN`, `STOP`); it never sends `REGION`, `RGB*`, `DEAUTH*`, `PORTAL`, `BEACONSPAM`, `CAPTURE`, `PMKID` or any
+> other active command of the official firmware.
 
 ## Physical layer (applies to both)
 
@@ -37,9 +44,13 @@ Two dialects. The FAP detects automatically which one is present.
 | `CAPS` | – | ✓ | `CAPS:listap,rssi_track,sta_scan` |
 | `STA_START <BSSID> <channel>` | – | ✓ from 0.2.0 | `STAS:` once per second, then `STA2:` for changed stations |
 | `STA_STOP` | – | ✓ from 0.2.0 | `STAS:END` (only when active, otherwise no answer) |
+| `RADAR <W\|S> <mac12> <channel>` | official FW cap `R` | – | `RADAR:` lines (~10 / s) until `STOP` |
+| `STASCAN <bssid12> <channel> 8` | official FW cap `R` | – | n × `STA:`, then `STA:OK` (`STAT:` diagnostics ignored) |
 
-The FAP sends **only** these commands. `REGION`, `RGB*` and all active/disturbing commands
-of the original firmware are never sent.
+`RADAR`/`STASCAN` are the official 5Ghost firmware's own commands (used by its Signal Radar and client-list
+features), read from the public FAP source. The MAC/BSSID is written **without** colons (12 hex). The FAP sends
+**only** read-only commands (`HELLO`, `LISTAP`, `RADAR`, `STASCAN`, `STOP`; plus `RSSI_*`, `STA_*`, `PING`, `CAPS`
+for the own firmware). `REGION`, `RGB*` and all active/disturbing commands of the original firmware are never sent.
 
 ### `RSSI_START` target
 
@@ -85,6 +96,27 @@ RSSI:<mac>|<channel>|<rssi>|<board_ms>
 RSSI:<mac>|<channel>|-|<board_ms>          (no frame in this period)
 RSSI:END                                   (stream ended: RSSI_STOP, STOP or 60 s without a command)
 ```
+
+### `RADAR:` (official firmware, cap `R`)
+```
+RADAR:<rssi>|<pkts>|<age_ms>
+```
+- The stream is for the **current** `RADAR` target; the line carries no MAC. `rssi` −127…0 dBm, `pkts` 0…65535
+  frames counted in the period, `age_ms` 0…600000.
+- A real measurement needs `pkts > 0` and a plausible level (−115…−1 dBm); otherwise the FAP treats it as
+  "no value" (a quiet period reports e.g. `RADAR:0|0|<age>`), never as 0 dBm.
+- The stream runs ~10 Hz until `STOP`. There is no `PING` keep-alive and no `RADAR:END` marker.
+
+### `STA:` / `STA:OK` (official firmware, STASCAN)
+```
+STA:<idx>|<mac>|<rssi or ->|<frames>        one client of the selected BSSID (mac is 12 hex, no colons)
+STAT:<text>                                 diagnostic line, ignored
+STA:OK                                      the one-shot client list is complete
+```
+- `STASCAN` is a one-shot scan: the firmware returns the `STA:` rows once, then `STA:OK`. The FAP drops a row
+  whose `mac` is a group address, maps each client into the station table (shown as "likely associated", since
+  STASCAN attributes stations to the BSSID) and offers a `RADAR S` RSSI search per client.
+- `ERR:STASCAN:<code>` (or `ERR:UNKNOWN` on firmware without the feature) marks the scan as rejected.
 
 ### `STAS:` / `STA2:` (wrf/2, feature `sta_scan`)
 

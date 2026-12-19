@@ -107,6 +107,15 @@ void wrf_format_mac(const uint8_t mac[6], char out[18]) {
     }
 }
 
+void wrf_format_mac12(const uint8_t mac[6], char out[13]) {
+    static const char hx[] = "0123456789ABCDEF";
+    for(int i = 0; i < 6; i++) {
+        out[i * 2] = hx[mac[i] >> 4];
+        out[i * 2 + 1] = hx[mac[i] & 0xF];
+    }
+    out[12] = '\0';
+}
+
 /* Copy SSID bytes into a printable buffer. If pct_decode, "%XX" sequences are decoded first.
  * Returns false if longer than 32 bytes after decoding. */
 static bool copy_ssid(Span s, bool pct_decode, char out[WRF_SSID_BUF]) {
@@ -350,6 +359,52 @@ static WrfLineType parse_sta_status(const char* s, size_t len, WrfStaStatus* st)
     return WrfLineStaStatus;
 }
 
+/* official 5Ghost firmware: RADAR:<rssi>|<pkts>|<age_ms> (Signal Radar, 10 Hz per target) */
+static WrfLineType parse_radar(const char* s, size_t len, WrfRadar* r) {
+    Span f[MAX_FIELDS];
+    size_t n = split(s, len, '|', f, MAX_FIELDS);
+    memset(r, 0, sizeof(*r));
+    if(n != 3) return WrfLineMalformed;
+    long rssi, pkts;
+    uint32_t age;
+    if(!parse_int(f[0], -127, 0, &rssi)) return WrfLineMalformed;
+    if(!parse_int(f[1], 0, 65535, &pkts)) return WrfLineMalformed;
+    if(!parse_u32(f[2], &age) || age > 600000u) return WrfLineMalformed;
+    r->pkts = (uint16_t)pkts;
+    r->age_ms = age;
+    /* A real hit needs frames and a plausible level; otherwise it is "no value",
+     * never 0 dBm. Mirror the firmware's own guard (pkts>0 => rssi in -115..-1). */
+    if(pkts > 0 && rssi <= -1 && rssi >= -115) {
+        r->rssi = (int16_t)rssi;
+    } else {
+        r->rssi = WRF_RSSI_INVALID;
+    }
+    return WrfLineRadar;
+}
+
+/* official 5Ghost firmware: STA:<idx>|<mac>|<rssi>|<frames> (one STASCAN station row) */
+static WrfLineType parse_sta_scan(const char* s, size_t len, WrfStaScan* st) {
+    Span f[MAX_FIELDS];
+    size_t n = split(s, len, '|', f, MAX_FIELDS);
+    memset(st, 0, sizeof(*st));
+    if(n != 4) return WrfLineMalformed;
+    long idx;
+    if(!parse_int(f[0], 0, 65535, &idx)) return WrfLineMalformed;
+    st->idx = (uint16_t)idx;
+    if(!wrf_parse_mac(f[1].p, f[1].n, st->mac)) return WrfLineMalformed;
+    if(st->mac[0] & 1u) return WrfLineMalformed; /* a station is never a group address */
+    long rssi;
+    if(is_dash(f[2])) {
+        st->rssi = WRF_RSSI_INVALID;
+    } else if(parse_int(f[2], -200, 50, &rssi)) {
+        st->rssi = (rssi <= -1 && rssi >= -120) ? (int16_t)rssi : WRF_RSSI_INVALID;
+    } else {
+        return WrfLineMalformed;
+    }
+    if(!parse_u32(f[3], &st->frames)) return WrfLineMalformed;
+    return WrfLineStaScan;
+}
+
 WrfLineType wrf_parse_line(const char* line, WrfLine* out) {
     if(!line || !out) return WrfLineMalformed;
     memset(out, 0, sizeof(*out));
@@ -383,6 +438,14 @@ WrfLineType wrf_parse_line(const char* line, WrfLine* out) {
         t = parse_sta_status(line + 5, len - 5, &out->u.sta_status);
     } else if(starts_with(line, len, "STA2:")) {
         t = parse_sta(line + 5, len - 5, &out->u.sta);
+    } else if(starts_with(line, len, "RADAR:")) {
+        t = parse_radar(line + 6, len - 6, &out->u.radar);
+    } else if(len == 6 && starts_with(line, len, "STA:OK")) {
+        t = WrfLineStaScanOk;
+    } else if(starts_with(line, len, "STAT:")) {
+        t = WrfLineUnknown; /* STASCAN diagnostic line – ignored like the official FAP */
+    } else if(starts_with(line, len, "STA:")) {
+        t = parse_sta_scan(line + 4, len - 4, &out->u.sta_scan);
     } else if(len == 4 && starts_with(line, len, "PONG")) {
         t = WrfLinePong;
     } else if(starts_with(line, len, "ERR:")) {
@@ -402,6 +465,14 @@ bool wrf_ident_has_feat(const WrfIdent* id, const char* word) {
         while(*e && *e != ',') e++;
         if((size_t)(e - p) == wl && memcmp(p, word, wl) == 0) return true;
         p = *e ? e + 1 : e;
+    }
+    return false;
+}
+
+bool wrf_ident_has_cap(const WrfIdent* id, char letter) {
+    if(!id || letter == '\0') return false;
+    for(const char* p = id->caps; *p; p++) {
+        if(*p == letter) return true;
     }
     return false;
 }
@@ -428,6 +499,23 @@ size_t wrf_cmd_sta_start(char* buf, size_t size, const uint8_t bssid[6], uint16_
     char mac[18];
     wrf_format_mac(bssid, mac);
     int n = snprintf(buf, size, "STA_START %s %u\n", mac, (unsigned)channel);
+    if(n < 0 || (size_t)n >= size) return 0;
+    return (size_t)n;
+}
+
+size_t wrf_cmd_radar(char* buf, size_t size, char kind, const uint8_t mac[6], uint16_t channel) {
+    if(kind != 'W' && kind != 'S') return 0;
+    char m[13];
+    wrf_format_mac12(mac, m);
+    int n = snprintf(buf, size, "RADAR %c %s %u\n", kind, m, (unsigned)channel);
+    if(n < 0 || (size_t)n >= size) return 0;
+    return (size_t)n;
+}
+
+size_t wrf_cmd_stascan(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel) {
+    char m[13];
+    wrf_format_mac12(bssid, m);
+    int n = snprintf(buf, size, "STASCAN %s %u 8\n", m, (unsigned)channel);
     if(n < 0 || (size_t)n >= size) return 0;
     return (size_t)n;
 }

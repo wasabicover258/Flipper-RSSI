@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0 – 2026-12-19 (Flipper app only; no firmware change)
+
+### Runs on the stock PINGEQUA 5Ghost firmware (both apps, one firmware)
+
+The app now speaks the official 5Ghost board firmware's own UART dialect, so the **unmodified** PINGEQUA
+firmware serves both the original *5Ghost WiFi Lab* app and this one. Nothing in the PINGEQUA firmware is
+changed or removed, and no attack features are added. The board firmware is PINGEQUA's closed/GPLv3-upstream
+firmware; it is not rebuilt, patched or redistributed here.
+
+- **Firmware detection:** an `IDENT:` with single-letter `caps` and no wrf/2 `feat=` words is treated as the
+  official firmware. The capability letter `R` (Signal Radar, firmware ≥ 3.0.0) enables the RSSI search and the
+  station overview.
+- **RSSI search via `RADAR`:** on the official firmware the app sends `RADAR W <mac> <ch>` (AP) or
+  `RADAR S <mac> <ch>` (station) and reads the `RADAR:<rssi>|<pkts>|<age_ms>` stream (~10 Hz) into the same
+  smoothing / trend / peak / history / beep pipeline. On the WRF firmware it keeps using `RSSI_START`.
+- **Station overview via `STASCAN`:** on the official firmware the app sends `STASCAN <bssid> <ch> 8` and reads
+  the one-shot `STA:<idx>|<mac>|<rssi>|<frames>` … `STA:OK` client list. On the WRF firmware it keeps using the
+  continuous `STA_START` observation.
+- **Stop:** `STOP` ends the RADAR stream / STASCAN on the official firmware; `RSSI_STOP` / `STA_STOP` stay for WRF.
+  No `PING` keep-alive is sent on the official firmware (it streams RADAR until `STOP`).
+- Board-info shows the active backend (`compat (LISTAP)` / `fast (RSSI_START)` / `radar (RADAR)`); the search
+  screen shows the rate (`1/11s` / `2/s` / `10/s`).
+- **Web page rebuilt around the stock firmware:** step 1 links to the official PINGEQUA flasher
+  (`flash.pingequa.com`, their firmware is not re-hosted), step 2 downloads this app. The USB test console is now
+  firmware-aware (RADAR / STASCAN on the official firmware), the simulator gained a stock-firmware mode
+  (`?sim=1`), and the Web-Serial flasher for our own open WRF firmware moved to an "advanced" section.
+- Tests: +RADAR / STASCAN parser and session tests (host) and a stock-firmware protocol test (web flasher).
+
 ## 0.3.1 – 2026-12-16 (Flipper app only; firmware stays 0.2.0)
 
 - The display stays lit the whole time the app is open (`sequence_display_backlight_enforce_on` at

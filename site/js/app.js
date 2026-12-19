@@ -6,8 +6,12 @@ import { SimDevice, SimTransport } from "./sim.js";
 import { beepTone } from "./beep.js";
 
 const $ = (id) => document.getElementById(id);
-const SIM = new URLSearchParams(location.search).has("sim");
+const PARAMS = new URLSearchParams(location.search);
+const SIM = PARAMS.has("sim");
+// Which firmware the demo emulates: the recommended path is the stock 5Ghost firmware.
+const SIM_FW_KIND = PARAMS.get("sim") === "wrf" ? "wrf" : "stock";
 const CH340_VID = 0x1a86;
+const noColon = (mac) => mac.replace(/:/g, "").toUpperCase();
 
 const st = {
   t: null, // transport
@@ -21,6 +25,7 @@ const st = {
   scanTimer: null,
   track: null,
   feat: [],
+  fwKind: "other", // "wrf" | "stock" (official 5Ghost) | "other"
   sta: null,
   pingTimer: null,
   beepTimer: null,
@@ -66,10 +71,11 @@ function updateButtons() {
 async function connect() {
   try {
     if (SIM) {
-      st.simDev = new SimDevice({ idleSyncMs: 150 });
+      st.simDev = new SimDevice({ idleSyncMs: 150, fw: SIM_FW_KIND });
       st.t = new SimTransport(st.simDev);
       await st.t.open();
-      setStatus($("conn-status"), "Connected: simulator", "ok");
+      setStatus($("conn-status"), "Connected: simulator (" +
+        (SIM_FW_KIND === "stock" ? "official 5Ghost firmware" : "WRF firmware") + ")", "ok");
     } else {
       const port = await navigator.serial.requestPort();
       const t = new WebSerialTransport(port);
@@ -84,6 +90,9 @@ async function connect() {
       setStatus($("conn-status"), "Connected: " + id + chip + ", 115200 baud", "ok");
     }
     st.t.onData(onBytes);
+    st.fwKind = "other";
+    st.feat = [];
+    send("HELLO"); // identify right away so Track/Stations use the right protocol (RADAR vs RSSI_START)
   } catch (e) {
     if (e && e.name === "NotFoundError") setStatus($("conn-status"), "No port chosen");
     else setStatus($("conn-status"), "Connection failed: " + (e.message || e) +
@@ -259,10 +268,17 @@ function onLine(line) {
   if (line.startsWith("IDENT:")) {
     const kv = Object.fromEntries(line.slice(6).split(";").map((p) => p.split("=")).filter((p) => p.length === 2));
     const own = kv.brand === "WRF";
+    const caps = kv.caps || "";
+    // Stock 5Ghost firmware: single-letter caps, 'R' = Signal Radar (per-target RSSI + STASCAN).
+    const stock = !own && caps.includes("R");
+    st.fwKind = own ? "wrf" : stock ? "stock" : "other";
     st.feat = own && kv.feat ? kv.feat.split(",") : [];
     if (st.aps.length) renderAps();
+    const note = own ? " – WRF firmware running" :
+      stock ? " – official 5Ghost firmware (RADAR + STASCAN supported)" :
+      " – other firmware; RSSI tracking needs the official 5Ghost (caps R) or the WRF firmware";
     setStatus($("ident"), "Board: " + (kv.brand || "?") + ", firmware " + (kv.fw || "?") + ", protocol " + (kv.proto || "?") +
-      (own ? " – WRF firmware running" : " – other firmware (e.g. original); RSSI tracking needs WRF"), own ? "ok" : "");
+      note, own || stock ? "ok" : "");
   } else if (line.startsWith("AP:") || line.startsWith("AP2:")) {
     const ap = parseAp(line);
     if (ap) st.aps.push(ap);
@@ -282,15 +298,27 @@ function onLine(line) {
     onStaStatus(line.slice(5).split("|"));
   } else if (line.startsWith("STA2:")) {
     onSta(line.slice(5).split("|"));
+  } else if (line === "STA:OK") {
+    if (st.sta) {
+      $("sta-status").textContent = st.sta.rows.size + " client(s) found (one-shot scan complete).";
+      st.sta.done = true;
+    }
+  } else if (line.startsWith("STAT:")) {
+    // STASCAN diagnostic line, ignored
+  } else if (line.startsWith("STA:")) {
+    onStaScan(line.slice(4).split("|"));
+  } else if (line.startsWith("RADAR:")) {
+    onRadar(line.slice(6).split("|"));
   } else if (line.startsWith("RSSI:") && line !== "RSSI:END") {
     onRssi(line.slice(5).split("|"));
   } else if (line === "RSSI:END") {
     if (st.track) setStatus($("ident"), "Tracking ended");
     stopTracking(false);
   } else if (line.startsWith("ERR:")) {
-    setStatus($("ident"), "Board reports: " + line, "err");
-    if (line.startsWith("ERR:RSSI_START")) stopTracking(false);
-    if (line.startsWith("ERR:STA_START")) {
+    // ERR:UNKNOWN is a normal answer to a capability the firmware lacks: do not shout.
+    if (!line.startsWith("ERR:UNKNOWN")) setStatus($("ident"), "Board reports: " + line, "err");
+    if (line.startsWith("ERR:RSSI_START") || line.startsWith("ERR:RADAR")) stopTracking(false);
+    if (line.startsWith("ERR:STA_START") || line.startsWith("ERR:STASCAN")) {
       if (st.sta) $("sta-status").textContent = "Rejected: " + line;
       stopStations(false);
     }
@@ -315,7 +343,7 @@ function renderAps() {
     b.textContent = "Track";
     b.addEventListener("click", () => startTracking(ap));
     td.appendChild(b);
-    if (st.feat.includes("sta_scan")) {
+    if (st.feat.includes("sta_scan") || st.fwKind === "stock") {
       const b2 = document.createElement("button");
       b2.textContent = "Stations";
       b2.addEventListener("click", () => startStations(ap));
@@ -351,8 +379,13 @@ function beginTrack(target) {
   $("track-rssi").textContent = "–";
   $("track-trend").textContent = "";
   $("track-rate").textContent = "waiting for values";
-  send("RSSI_START " + target.mac + " " + target.ch);
-  st.pingTimer = setInterval(() => send("PING"), 10000); // keeps the stream alive (firmware ends it after 60 s silence)
+  if (st.fwKind === "stock") {
+    // Official 5Ghost firmware: per-target RADAR stream (W = AP, S = station). No PING keep-alive.
+    send("RADAR " + (target.station ? "S" : "W") + " " + noColon(target.mac) + " " + target.ch);
+  } else {
+    send("RSSI_START " + target.mac + " " + target.ch);
+    st.pingTimer = setInterval(() => send("PING"), 10000); // keeps the WRF stream alive (ends after 60 s silence)
+  }
   beepStart();
 }
 
@@ -407,19 +440,30 @@ function startStations(ap) {
   $("sta-ch").textContent = String(ap.ch);
   $("sta-status").textContent = "starting …";
   $("sta-table").querySelector("tbody").textContent = "";
-  send("STA_START " + ap.bssid + " " + ap.ch);
-  st.pingTimer = setInterval(() => send("PING"), 10000);
-  st.staTimer = setTimeout(function check() {
-    if (!st.sta) return;
-    const silent = Date.now() - (st.sta.statusAt || st.sta.t0);
-    if (silent > 4000) $("sta-status").textContent = "No answer from the board for " + Math.round(silent / 1000) + " s.";
-    st.staTimer = setTimeout(check, 1000);
-  }, 1000);
+  if (st.fwKind === "stock") {
+    // Official 5Ghost firmware: one-shot STASCAN, returns STA: rows then STA:OK. No keep-alive.
+    send("STASCAN " + noColon(ap.bssid) + " " + ap.ch + " 8");
+    st.staTimer = setTimeout(function check() {
+      if (!st.sta || st.sta.done) return;
+      const silent = Date.now() - (st.sta.statusAt || st.sta.t0);
+      if (silent > 30000) $("sta-status").textContent = "No answer from the board (30 s).";
+      st.staTimer = setTimeout(check, 1000);
+    }, 1000);
+  } else {
+    send("STA_START " + ap.bssid + " " + ap.ch);
+    st.pingTimer = setInterval(() => send("PING"), 10000);
+    st.staTimer = setTimeout(function check() {
+      if (!st.sta) return;
+      const silent = Date.now() - (st.sta.statusAt || st.sta.t0);
+      if (silent > 4000) $("sta-status").textContent = "No answer from the board for " + Math.round(silent / 1000) + " s.";
+      st.staTimer = setTimeout(check, 1000);
+    }, 1000);
+  }
 }
 
 function stopStations(sendStop) {
   if (st.sta && sendStop) {
-    send("STA_STOP");
+    send(st.fwKind === "stock" ? "STOP" : "STA_STOP");
     $("sta-status").textContent = "Stopped. " + $("sta-status").textContent;
   }
   if (st.sta) {
@@ -472,7 +516,7 @@ function renderStations() {
       tr.appendChild(td);
     });
     const td = document.createElement("td");
-    if (st.feat.includes("rssi_track")) {
+    if (st.feat.includes("rssi_track") || st.fwKind === "stock") {
       const b = document.createElement("button");
       b.textContent = "Track";
       const ap = st.sta.ap;
@@ -488,8 +532,45 @@ function stopTracking(sendStop) {
   clearTimeout(st.beepTimer);
   if (st.pingTimer) clearInterval(st.pingTimer);
   st.pingTimer = null;
-  if (st.track && sendStop) send("RSSI_STOP");
+  if (st.track && sendStop) send(st.fwKind === "stock" ? "STOP" : "RSSI_STOP");
   st.track = null;
+}
+
+// Official firmware RADAR stream: RADAR:<rssi>|<pkts>|<age_ms>. The line carries no MAC,
+// it belongs to the current RADAR target. A silent period reports pkts 0 / rssi 0.
+function onRadar(p) {
+  const tr = st.track;
+  if (!tr || p.length !== 3) return;
+  const rssi = parseInt(p[0], 10), pkts = parseInt(p[1], 10);
+  const valid = pkts > 0 && rssi <= -1 && rssi >= -115;
+  tr.count++;
+  if (valid) {
+    tr.vals.push(rssi);
+    tr.validAt = Date.now();
+    if (tr.vals.length > 5) tr.vals.shift();
+  }
+  const rate = tr.count / Math.max(1, (Date.now() - tr.t0) / 1000);
+  $("track-rate").textContent = rate.toFixed(1) + " values/s" + (valid ? "" : " · last value: no frame received");
+  if (!tr.vals.length) return;
+  const avg = tr.vals.reduce((a, b) => a + b, 0) / tr.vals.length;
+  tr.avg = avg;
+  $("track-rssi").textContent = String(Math.round(avg));
+  if (tr.prevAvg !== null && tr.count % 8 === 0) {
+    const d = avg - tr.prevAvg;
+    $("track-trend").textContent = d > 2 ? "▲ stronger" : d < -2 ? "▼ weaker" : "● steady";
+    tr.prevAvg = avg;
+  } else if (tr.prevAvg === null) tr.prevAvg = avg;
+}
+
+// Official firmware STASCAN row: STA:<idx>|<mac12>|<rssi or ->|<frames>
+function onStaScan(p) {
+  const s = st.sta;
+  if (!s || p.length !== 4 || !/^[0-9A-Fa-f]{12}$/.test(p[1])) return;
+  const mac = p[1].toUpperCase().replace(/(..)(?=.)/g, "$1:").slice(0, 17);
+  s.rows.set(mac, { mac, flags: "D", last: "D", rssi: p[2], rssiAge: "0", frames: p[3], lastAgo: "0", at: Date.now() });
+  s.statusAt = Date.now();
+  $("sta-status").textContent = s.rows.size + " client(s) of this AP (one-shot STASCAN) …";
+  renderStations();
 }
 
 function onRssi(p) {
