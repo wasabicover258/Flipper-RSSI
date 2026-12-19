@@ -149,6 +149,24 @@ static void test_rssi_lines(void) {
     CHECK(wrf_parse_line("RSSI:AA:BB:CC:DD:EE:01|36", &l) == WrfLineMalformed);
     CHECK(wrf_parse_line("RSSI:END", &l) == WrfLineRssiEnd);
     CHECK(wrf_parse_line("PONG", &l) == WrfLinePong);
+
+    /* official 5Ghost firmware: RADAR command (colon-less MAC) and RADAR: stream */
+    CHECK(wrf_cmd_radar(cmd, sizeof(cmd), 'W', m, 36) > 0);
+    CHECK_STR(cmd, "RADAR W AABBCCDDEE01 36\n");
+    CHECK(wrf_cmd_radar(cmd, sizeof(cmd), 'S', m, 149) > 0);
+    CHECK_STR(cmd, "RADAR S AABBCCDDEE01 149\n");
+    CHECK(wrf_cmd_radar(cmd, sizeof(cmd), 'B', m, 0) == 0); /* BLE not used by this app */
+    CHECK(wrf_cmd_radar(cmd, 12, 'W', m, 36) == 0); /* overflow */
+
+    CHECK(wrf_parse_line("RADAR:-57|4|300", &l) == WrfLineRadar);
+    CHECK(l.u.radar.rssi == -57 && l.u.radar.pkts == 4 && l.u.radar.age_ms == 300);
+    CHECK(wrf_parse_line("RADAR:0|0|120", &l) == WrfLineRadar); /* silent period -> no value */
+    CHECK(l.u.radar.rssi == WRF_RSSI_INVALID && l.u.radar.pkts == 0);
+    CHECK(wrf_parse_line("RADAR:-120|3|50", &l) == WrfLineRadar); /* frames but implausible level */
+    CHECK(l.u.radar.rssi == WRF_RSSI_INVALID);
+    CHECK(wrf_parse_line("RADAR:-57|4", &l) == WrfLineMalformed); /* missing field */
+    CHECK(wrf_parse_line("RADAR:5|4|300", &l) == WrfLineMalformed); /* rssi out of range */
+    CHECK(wrf_parse_line("RADAR:-57|4|700000", &l) == WrfLineMalformed); /* age out of range */
 }
 
 /* ---------------- AP table ---------------- */
@@ -472,9 +490,16 @@ static void test_sta_lines(void) {
     CHECK(l.u.sta_status.channel == 149 && l.u.sta_status.stations == 4 && l.u.sta_status.frames_bss == 120);
     CHECK(wrf_parse_line("STAS:AA:BB:CC:DD:EE:03|0|4|900|120|0|5000", &l) == WrfLineMalformed);
     CHECK(wrf_parse_line("STAS:END", &l) == WrfLineStaEnd);
-    /* the original firmware's station lines are not ours */
-    CHECK(wrf_parse_line("STA:0|AABBCCDDEEFF|-50|3", &l) == WrfLineUnknown);
-    CHECK(wrf_parse_line("STA:OK", &l) == WrfLineUnknown);
+    /* official firmware STASCAN rows and finish marker */
+    CHECK(wrf_parse_line("STA:0|AABBCCDDEEFF|-50|3", &l) == WrfLineStaScan);
+    CHECK(l.u.sta_scan.idx == 0 && l.u.sta_scan.rssi == -50 && l.u.sta_scan.frames == 3);
+    CHECK(l.u.sta_scan.mac[0] == 0xAA && l.u.sta_scan.mac[5] == 0xFF);
+    CHECK(wrf_parse_line("STA:1|AABBCCDDEEFF|-|7", &l) == WrfLineStaScan); /* no rssi yet */
+    CHECK(l.u.sta_scan.rssi == WRF_RSSI_INVALID && l.u.sta_scan.frames == 7);
+    CHECK(wrf_parse_line("STA:0|01BBCCDDEEFF|-50|3", &l) == WrfLineMalformed); /* group address */
+    CHECK(wrf_parse_line("STA:0|AABBCCDDEEFF|-50", &l) == WrfLineMalformed); /* missing field */
+    CHECK(wrf_parse_line("STA:OK", &l) == WrfLineStaScanOk);
+    CHECK(wrf_parse_line("STAT:anything here", &l) == WrfLineUnknown); /* diagnostic, ignored */
     char b[48];
     uint8_t m[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x03};
     CHECK(wrf_cmd_sta_start(b, sizeof(b), m, 149) > 0);
@@ -745,6 +770,126 @@ static void test_session_station_search(void) {
     CHECK(s.state == SessionStations);
 }
 
+/* ---------------- official 5Ghost firmware (RADAR + STASCAN) ---------------- */
+
+/* The official firmware advertises proto=1 and single-letter caps; 'R' adds Signal Radar. */
+static void feed_ident_official(Session* s, uint32_t t) {
+    session_on_line(s, "IDENT:brand=5GHOST;fw=3.0.0;proto=1;caps=DSEBHLICKR", t);
+}
+
+static void test_session_radar(void) {
+    static Session s;
+    static Mock m;
+    memset(&m, 0, sizeof(m));
+    SessionConfig cfg;
+    session_default_config(&cfg);
+    session_init(&s, &cfg, mock_send, mock_sample, &m);
+    session_probe(&s, 0);
+    feed_ident_official(&s, 10);
+    CHECK(session_fast_mode_available(&s));
+    CHECK_STR(session_rssi_backend_name(&s), "radar (RADAR)");
+
+    session_start_scan(&s, 20);
+    feed_scan(&s, 100, -60);
+    int idx = 0;
+    while(s.table.e[idx].ap.bssid[5] != 3) idx++;
+
+    /* AP RSSI search uses RADAR W, not RSSI_START */
+    CHECK(session_track(&s, (uint16_t)idx, 200));
+    CHECK(s.mode == TrackModeRadar);
+    CHECK_STR(last_sent(&m), "RADAR W AABBCCDDEE03 149\n");
+    session_on_line(&s, "RADAR:-47|6|100", 300);
+    CHECK(m.last_raw == -47);
+    session_on_line(&s, "RADAR:0|0|200", 400); /* silent period -> miss */
+    CHECK(m.last_raw == RSSI_NONE);
+    int n = m.samples;
+    session_tick(&s, 400 + 3000); /* watchdog records a miss on silence */
+    CHECK(m.samples == n + 1 && m.last_raw == RSSI_NONE);
+    /* no PING keep-alive in radar mode (official fw may not implement it) */
+    int before = m.n;
+    session_tick(&s, 400 + 3000 + cfg.fast_keepalive_ms + 1);
+    CHECK(m.n == before + 0 || strcmp(last_sent(&m), "PING\n") != 0);
+
+    /* stop ends the RADAR stream with STOP */
+    session_stop(&s, 9000);
+    CHECK_STR(last_sent(&m), "STOP\n");
+    CHECK(s.state == SessionApList);
+
+    /* RADAR rejected for an AP -> fall back to LISTAP sweeps */
+    session_track(&s, (uint16_t)idx, 10000);
+    CHECK(s.mode == TrackModeRadar);
+    session_on_line(&s, "ERR:RADAR:radio", 10100);
+    CHECK(s.mode == TrackModeCompat);
+    session_tick(&s, 10200);
+    CHECK_STR(last_sent(&m), "LISTAP\n");
+}
+
+static void test_session_stations_stock(void) {
+    static Session s;
+    static Mock m;
+    memset(&m, 0, sizeof(m));
+    SessionConfig cfg;
+    session_default_config(&cfg);
+    session_init(&s, &cfg, mock_send, mock_sample, &m);
+
+    /* official 2.9.0 (no 'R'): station overview not offered */
+    session_probe(&s, 0);
+    session_on_line(&s, "IDENT:brand=5GHOST;fw=2.9.0;proto=1;caps=DSEBHLICKP", 10);
+    session_start_scan(&s, 20);
+    feed_scan(&s, 100, -60);
+    CHECK(!session_sta_available(&s));
+
+    /* official 3.0.0 (cap 'R'): one-shot STASCAN client list */
+    feed_ident_official(&s, 200);
+    CHECK(session_sta_available(&s));
+    int idx = 0;
+    while(s.table.e[idx].ap.bssid[5] != 3) idx++;
+    CHECK(session_sta_start(&s, (uint16_t)idx, 300) == StaStartOk);
+    CHECK(s.state == SessionStations && s.sta_run == StaRunWaiting && s.sta_stock);
+    CHECK_STR(last_sent(&m), "STASCAN AABBCCDDEE03 149 8\n");
+
+    session_on_line(&s, "STA:0|02BBCCDDEE01|-58|20", 400);
+    session_on_line(&s, "STAT:diagnostic", 400); /* ignored */
+    session_on_line(&s, "STA:1|02BBCCDDEE02|-|5", 400); /* no rssi yet */
+    session_on_line(&s, "STA:2|FFBBCCDDEE03|-70|1", 400); /* group address -> malformed */
+    CHECK(s.sta.count == 2 && s.sta_bad_lines == 1 && s.sta_run == StaRunActive);
+    CHECK(s.sta.e[0].rssi == -58 && s.sta.e[1].rssi == WRF_RSSI_INVALID);
+    session_on_line(&s, "STA:OK", 450);
+    CHECK(s.sta_run == StaRunEnded && s.sta.count == 2);
+
+    /* no PING / no NoResponse timeout for the one-shot scan */
+    int before = m.n;
+    session_tick(&s, 450 + cfg.sta_timeout_ms + cfg.fast_keepalive_ms + 1);
+    CHECK(m.n == before && s.sta_run == StaRunEnded);
+
+    /* station RSSI search uses RADAR S */
+    uint8_t mac[6] = {0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01};
+    CHECK(session_track_station(&s, mac, 2000));
+    CHECK(s.state == SessionTracking && s.mode == TrackModeRadar && s.target_is_station);
+    CHECK_STR(last_sent(&m), "RADAR S 02BBCCDDEE01 149\n");
+    session_on_line(&s, "RADAR:-52|3|80", 2100);
+    CHECK(m.last_raw == -52);
+    /* a rejected station search is a hard error (cannot fall back to sweeps for a client) */
+    session_on_line(&s, "ERR:RADAR:radio", 2200);
+    CHECK(s.state == SessionError);
+
+    /* resume re-runs STASCAN, keeping the table */
+    session_stop(&s, 2300);
+    CHECK(session_sta_resume(&s, 2400) == StaStartOk);
+    CHECK(s.sta.count == 2 && s.sta_stock);
+    CHECK_STR(last_sent(&m), "STASCAN AABBCCDDEE03 149 8\n");
+
+    /* stop goes back to the AP list, table stays visible */
+    session_sta_stop(&s, 2500);
+    CHECK_STR(last_sent(&m), "STOP\n");
+    CHECK(s.state == SessionApList && s.sta.count == 2);
+
+    /* STASCAN rejected (older/unsupported firmware answers ERR) */
+    CHECK(session_sta_start(&s, (uint16_t)idx, 3000) == StaStartOk);
+    session_on_line(&s, "ERR:STASCAN:busy", 3100);
+    CHECK(s.sta_run == StaRunRejected);
+}
+
 int main(void) {
     test_mac();
     test_ident();
@@ -757,6 +902,8 @@ int main(void) {
     test_sta_lines();
     test_sta_table();
     test_session_stations();
+    test_session_radar();
+    test_session_stations_stock();
     test_beep();
     test_session_station_search();
     printf("%d passed, %d failed\n", g_pass, g_fail);

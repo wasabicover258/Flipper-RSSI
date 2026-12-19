@@ -12,7 +12,7 @@
 #include "session.h"
 #include "ui.h"
 
-#define APP_VERSION "0.3.1"
+#define APP_VERSION "0.4.0"
 
 typedef enum {
     MenuScan = 0,

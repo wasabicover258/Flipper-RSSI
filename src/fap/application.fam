@@ -7,7 +7,7 @@ App(
     entry_point="wifi_rssi_finder_app",
     stack_size=4 * 1024,
     fap_category="GPIO",
-    fap_version="0.3",
+    fap_version="0.4",
     fap_icon="wifi_rssi_finder.png",
     fap_description="Passive dual-band AP and station overview with an RSSI search (beep) for the 5Ghost BW16 board",
     fap_author="WiFi RSSI Finder contributors",

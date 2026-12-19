@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import {
   AmebaDFlasher, REGIONS, checksum32, buildErase, buildVerify, buildPacket, checksum8, validateImages,
 } from "../site/js/amebad.js";
-import { SimDevice, SimTransport, SIM_FW } from "../site/js/sim.js";
+import { SimDevice, SimTransport, SIM_FW, SIM_STOCK_FW } from "../site/js/sim.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 // firmware version: single source is src/firmware/config.h
@@ -171,6 +171,37 @@ async function run(faults, opts = {}) {
   const lines = text.split("\n");
   const rs = lines.filter((l) => l.startsWith("RSSI:02:53:49:4D:00:01|44|"));
   check(rs.length >= 2 && lines.includes("RSSI:END"), "simulator streams RSSI for a station MAC");
+}
+
+// --- 8. stock 5Ghost firmware simulation: IDENT proto=1 caps R, AP:, RADAR, STASCAN
+{
+  const dev = new SimDevice({ idleSyncMs: 60, fw: "stock" });
+  const t = new SimTransport(dev);
+  let text = "";
+  t.onData((b) => (text += String.fromCharCode(...b)));
+  const cmd = (s) => dev.write(Uint8Array.from(s + "\n", (c) => c.charCodeAt(0)));
+
+  cmd("HELLO");
+  cmd("LISTAP");
+  await new Promise((r) => setTimeout(r, 1700));
+  cmd("STASCAN 021122334402 44 8");
+  await new Promise((r) => setTimeout(r, 1400));
+  cmd("RADAR S 0253494D0001 44");
+  await new Promise((r) => setTimeout(r, 1000));
+  cmd("STOP");
+  await new Promise((r) => setTimeout(r, 50));
+  dev.stop();
+  const lines = text.split("\n");
+
+  check(lines.some((l) => /^IDENT:brand=5GHOST;fw=/.test(l) && /proto=1/.test(l) && /caps=\w*R/.test(l)),
+    "stock IDENT: proto=1 and caps includes R (" + SIM_STOCK_FW + ")");
+  const aps = lines.filter((l) => /^AP:\d+\|/.test(l));
+  check(aps.length >= 4 && lines.includes("SCAN:OK"), "stock LISTAP returns AP: lines then SCAN:OK");
+  check(aps.every((l) => !l.startsWith("AP2:")), "stock AP lines are AP: (not percent-encoded AP2:)");
+  const stas = lines.filter((l) => /^STA:\d+\|[0-9A-Fa-f]{12}\|(-?\d+|-)\|\d+$/.test(l));
+  check(stas.length >= 3 && lines.includes("STA:OK"), "stock STASCAN returns STA: rows then STA:OK");
+  const radar = lines.filter((l) => /^RADAR:-?\d+\|\d+\|\d+$/.test(l));
+  check(radar.length >= 5, "stock RADAR streams RADAR:<rssi>|<pkts>|<age> (" + radar.length + " lines)");
 }
 
 console.log(pass + " passed, " + fail + " failed");

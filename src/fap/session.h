@@ -52,6 +52,7 @@ typedef enum {
 typedef enum {
     TrackModeCompat = 0, /* repeated LISTAP sweeps (original 5Ghost firmware) */
     TrackModeFast, /* RSSI_START streaming (own firmware with feat=rssi_track) */
+    TrackModeRadar, /* RADAR streaming (official 5Ghost firmware with cap 'R', Signal Radar) */
 } TrackMode;
 
 typedef void (*SessionSendFn)(const char* cmd, void* ctx);
@@ -113,6 +114,7 @@ typedef struct {
     bool sta_valid; /* sta_bssid/sta_channel name the last observed AP */
     uint16_t sta_channel;
     StaRunState sta_run;
+    bool sta_stock; /* station overview uses the official firmware's one-shot STASCAN, not STA_START */
     WrfStaStatus sta_status; /* last STAS: line */
     bool sta_have_status;
     uint32_t sta_started_ms;
@@ -146,7 +148,9 @@ void session_set_interval(Session* s, uint32_t interval_ms);
 void session_set_filter(Session* s, uint8_t window, RssiMode mode);
 
 bool session_fast_mode_available(const Session* s);
-/* Own firmware with feat=sta_scan. */
+/* Short label of the active/available RSSI backend for the board-info view. */
+const char* session_rssi_backend_name(const Session* s);
+/* Own firmware with feat=sta_scan, or official firmware (one-shot STASCAN). */
 bool session_sta_available(const Session* s);
 /* Start passive station observation for the AP at table index idx. */
 StaStartResult session_sta_start(Session* s, uint16_t idx, uint32_t now_ms);

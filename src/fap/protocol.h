@@ -45,6 +45,9 @@ typedef enum {
     WrfLineSta, /* wrf/2 feat sta_scan: STA2: */
     WrfLineStaStatus, /* STAS:<bssid>|... */
     WrfLineStaEnd, /* STAS:END */
+    WrfLineRadar, /* official 5Ghost firmware (cap 'R'): RADAR:<rssi>|<pkts>|<age_ms> */
+    WrfLineStaScan, /* official 5Ghost firmware: STA:<idx>|<mac>|<rssi>|<frames> (STASCAN row) */
+    WrfLineStaScanOk, /* official 5Ghost firmware: STA:OK (STASCAN finished) */
 } WrfLineType;
 
 /* Station evidence flags (letters on the wire: D R A U P L), see docs/PROTOCOL.md. */
@@ -101,6 +104,21 @@ typedef struct {
     uint32_t elapsed_ms;
 } WrfStaStatus;
 
+/* official 5Ghost firmware RADAR stream line: RADAR:<rssi>|<pkts>|<age_ms> */
+typedef struct {
+    int16_t rssi; /* dBm, WRF_RSSI_INVALID if no plausible value / no frame in the period */
+    uint16_t pkts; /* frames counted by the firmware in this period (0 = silence) */
+    uint32_t age_ms; /* age of the reported measurement on the board */
+} WrfRadar;
+
+/* official 5Ghost firmware STASCAN row: STA:<idx>|<mac>|<rssi>|<frames> */
+typedef struct {
+    uint16_t idx;
+    uint8_t mac[6];
+    int16_t rssi; /* dBm, WRF_RSSI_INVALID if not plausible */
+    uint32_t frames;
+} WrfStaScan;
+
 typedef struct {
     WrfLineType type;
     union {
@@ -109,6 +127,8 @@ typedef struct {
         WrfRssi rssi;
         WrfSta sta;
         WrfStaStatus sta_status;
+        WrfRadar radar;
+        WrfStaScan sta_scan;
         char error[WRF_ERR_MAX]; /* text after "ERR:" / "SCAN:ERR" */
     } u;
 } WrfLine;
@@ -120,9 +140,14 @@ WrfLineType wrf_parse_line(const char* line, WrfLine* out);
 bool wrf_parse_mac(const char* s, size_t len, uint8_t mac[6]);
 /* Writes "AA:BB:CC:DD:EE:FF" (18 bytes incl. NUL). */
 void wrf_format_mac(const uint8_t mac[6], char out[18]);
+/* Writes "AABBCCDDEEFF" (13 bytes incl. NUL) – colon-less, as RADAR/STASCAN expect. */
+void wrf_format_mac12(const uint8_t mac[6], char out[13]);
 
 /* True if the ident advertises a wrf/2 feature word (e.g. "rssi_track"). */
 bool wrf_ident_has_feat(const WrfIdent* id, const char* word);
+/* True if the official single-letter caps string contains this capability letter
+ * (e.g. 'R' = Signal Radar / per-target RSSI on the 5Ghost firmware). */
+bool wrf_ident_has_cap(const WrfIdent* id, char letter);
 
 /* Band helper: channel > 14 is 5 GHz on this hardware (see audit). */
 static inline bool wrf_channel_is_5ghz(uint16_t ch) {
@@ -136,6 +161,11 @@ const char* wrf_security_label(uint32_t security);
 size_t wrf_cmd_rssi_start(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel);
 /* Build "STA_START <bssid> <ch>\n" into buf. Returns length or 0 on overflow. */
 size_t wrf_cmd_sta_start(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel);
+/* official 5Ghost firmware: "RADAR <kind> <mac12> <ch>\n", kind 'W' (AP) or 'S' (station).
+ * Returns length or 0 on overflow / invalid kind. */
+size_t wrf_cmd_radar(char* buf, size_t size, char kind, const uint8_t mac[6], uint16_t channel);
+/* official 5Ghost firmware: "STASCAN <bssid12> <ch> 8\n". Returns length or 0 on overflow. */
+size_t wrf_cmd_stascan(char* buf, size_t size, const uint8_t bssid[6], uint16_t channel);
 /* One evidence letter -> WRF_STA_* bit, 0 if not a valid letter. */
 uint8_t wrf_sta_flag(char c);
 

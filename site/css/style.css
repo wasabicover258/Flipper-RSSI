@@ -60,6 +60,13 @@ button {
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
+a.btn {
+  display: inline-block; font: inherit; padding: 10px 18px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text);
+  text-decoration: none; cursor: pointer;
+}
+a.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+a.btn:hover { filter: brightness(1.08); }
 input[type="text"] {
   font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line);
   background: var(--card); color: var(--text); flex: 1; min-width: 200px;
